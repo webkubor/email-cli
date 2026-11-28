@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -322,8 +323,14 @@ WEB_ROWS_BODY = r"""
 // Gmail 列表行 / 搜索结果行的字段提取。
 // 实测两种页面的 DOM 不同：
 //   - 收件箱行：span.bqe=纯主题；带 data-legacy-thread-id 的元素可能是主题，也可能是预览
-//   - 搜索结果行：span.bqe 缺失，span.zF 可能为空，发件人与主题挤在同一个单元格里
+//   - 搜索结果行：span.bqe 缺失，发件人与主题挤在同一个单元格里
 // 所以每项都要多级回退，不能只认一个选择器。
+//
+// 主题的可靠取法（实测 2026-11-28）：主题容器是 div.y6，里面的 span 就是纯主题。
+//   收件箱行：<div class="y6"><span class="bog"><span class="bqe">主题</span>
+//   搜索行：  <div class="y6"><span class="bog"><span data-legacy-thread-id="...">主题</span>
+// 用 tds[4].split(" - ")[0] 兜底是不行的 —— 主题本身含 " - " 时会被截断
+//（实测 "[YuJunZhiXue/dsh-purge] Release v1.1.92 - v1.1.92" 被截）。
 //
 // 这段是**内联**进 page.evaluate 回调的：evaluate 在 Page 上下文执行，
 // 外面定义的函数在页面里不可见（实测 ReferenceError: extractRows is not defined）。
@@ -341,14 +348,17 @@ for (const tr of document.querySelectorAll("tr.zA")) {
     sender = cell3.split(",")[0].trim();
   }
 
-  // 主题：span.bqe 是纯主题；没有就用主题区单元格去掉 " - 预览片段"
+  // 主题：优先主题容器 div.y6，其次 span.bqe，最后退回主题单元格
+  const y6 = tr.querySelector(".y6");
   const bqe = tr.querySelector("span.bqe");
-  const subject = bqe
-    ? clean(bqe.innerText)
-    : clean(tds[4].innerText).split(" - ")[0].trim();
+  let subject = "";
+  if (y6) subject = clean(y6.innerText);
+  else if (bqe) subject = clean(bqe.innerText);
+  if (!subject) subject = clean(tds[4].innerText);
 
   const date = clean((tr.querySelector("span.xW") || tds[7]).innerText);
-  const idHost = tr.querySelector("[data-legacy-thread-id]");
+  const idHost = (y6 && y6.querySelector("[data-legacy-thread-id]"))
+    || tr.querySelector("[data-legacy-thread-id]");
   const threadId = idHost ? (idHost.getAttribute("data-legacy-thread-id") || "") : "";
   out.push({sender, subject, date, threadId});
 }
@@ -410,6 +420,62 @@ console.log(JSON.stringify({ok: true, mail: info}));
     return payload.get("mail", {})
 
 
+def web_stats(account: dict) -> dict:
+    """web 通道统计：Gmail 收件箱页标题里带收件箱总数（形如「收件箱 (229) - ...」）。"""
+    if not shutil.which("ego-browser"):
+        raise MailctlError("web 通道需要 ego-browser，未找到")
+    script = r"""
+const task = await taskSpace("mailctl");
+const page = task.page("p1");
+await page.goto("https://mail.google.com/mail/u/0/#inbox");
+await new Promise(r => setTimeout(r, 4000));
+const info = await page.evaluate(() => {
+  // 页面里的收件箱 tab 文本形如「收件箱 (229)」，比标题稳
+  const tab = [...document.querySelectorAll("a, div, span")]
+    .map(e => (e.innerText || "").trim())
+    .find(t => /^收件箱\s*\((\d+)\)$/.test(t)) || "";
+  const m = tab.match(/\((\d+)\)/);
+  const title = document.title;
+  const tm = title.match(/收件箱\s*\((\d+)\)/);
+  return {inbox: m ? Number(m[1]) : (tm ? Number(tm[1]) : null), title};
+});
+console.log(JSON.stringify({ok: true, stats: info}));
+"""
+    payload = _run_ego(script)
+    return payload.get("stats", {})
+
+
+def web_codes(account: dict, query: str, limit: int) -> dict:
+    """web 通道提取验证码：网页搜主题 → 逐封读正文 → 字面提取数字。
+
+    两个已踩过的坑：
+    ① Gmail 网页搜索是**模糊**的，搜「验证码」会返回正文里含这个词的无关邮件
+       （实测搜「验证码」返回 GitLab 删除通知），所以结果必须再按**主题**过滤一次，
+       否则会把订单号、任务号当验证码报出去。
+    ② 每读一封要开一次会话页（约 5 秒），所以只读少量几封。
+    """
+    if not shutil.which("ego-browser"):
+        raise MailctlError("web 通道需要 ego-browser，未找到")
+    rows = web_search(account, query, limit, "subject").get("rows", [])
+    # 主题必须真含关键词；web 搜索的模糊命中一律丢掉
+    rows = [r for r in rows if query in (r.get("subject", "") or "")]
+    items = []
+    for row in rows:
+        thread_id = row.get("threadId", "")
+        if not thread_id:
+            continue
+        mail = web_read(account, thread_id)
+        body = mail.get("body", "")
+        hits = re.findall(r"\b\d{4,8}\b", body or "")
+        codes = [v for v in hits if not re.fullmatch(r"(19|20)\d{2}", v)][:5]
+        items.append({
+            "date": row.get("date", ""),
+            "subject": mail.get("subject") or row.get("subject", ""),
+            "codes": codes,
+        })
+    return {"items": items, "matched": len(rows)}
+
+
 def print_accounts(accounts: list[dict]) -> None:
     print(f"{'账号':<34} {'类型':<11} {'通道':<6} {'Gmail':<6} 说明")
     print("-" * 92)
@@ -422,7 +488,7 @@ def print_accounts(accounts: list[dict]) -> None:
                 note += f"；Chrome profile {acc['chrome_profile']} 亦已登录"
         else:
             note = (f"仅浏览器登录（Chrome profile {acc['chrome_profile']}），"
-                    f"可列信 / 搜信 / 读正文，不可标记已读")
+                    f"可列信 / 搜信 / 读正文 / 提验证码，不可标记已读")
         print(
             f"{acc['key']:<34} {acc['kind']:<11} {acc['channel']:<6} "
             f"{'是' if acc['gmail'] else '否':<6} {note}"
@@ -505,15 +571,28 @@ def cmd_list(args: argparse.Namespace) -> int:
     return _each(args, lambda acc: _list_one(acc, args))
 
 
-def web_search(account: dict, query: str, limit: int) -> dict:
-    """web 通道搜索：用 Gmail 网页自带搜索框，服务端索引，比抓 DOM 快。"""
+def web_search(account: dict, query: str, limit: int, scope: str = "subject") -> dict:
+    """web 通道搜索：走 Gmail 网页自带搜索，服务端索引，比抓 DOM 快。
+
+    两个实测出来的坑（2026-11-28）：
+    ① Gmail 是 SPA，**只 goto 搜索 URL 不会重新渲染结果** —— 页面留着上一次的
+       收件箱行（实测搜一个根本不存在的词，仍返回 50 行收件箱邮件）。必须
+       goto 之后再 reload 一次，结果才是真的。
+    ② scope 映射成 Gmail 自己的算子：subject→subject:、sender→from:、
+       body→全文。默认走 subject:，因为「搜正文」会把订单号、任务号
+       一堆无关邮件也捞进来。
+    """
     if not shutil.which("ego-browser"):
         raise MailctlError("web 通道需要 ego-browser，未找到")
+    op = {"subject": "subject:", "sender": "from:", "body": ""}.get(scope, "subject:")
+    term = (op + query).strip()
     script = r"""
 const task = await taskSpace("mailctl");
 const page = task.page("p1");
-await page.goto("https://mail.google.com/mail/u/0/#search/" + encodeURIComponent(QUERY));
-await new Promise(r => setTimeout(r, 4500));
+await page.goto("https://mail.google.com/mail/u/0/#search/" + encodeURIComponent(TERM));
+// SPA 不重渲染，必须 reload 才能拿到搜索结果（否则是上一次的收件箱行）
+await page.reload();
+await new Promise(r => setTimeout(r, 5000));
 const rows = await page.evaluate(() => {
 ROWS_BODY
   return out.slice(0, LIMIT);
@@ -521,7 +600,7 @@ ROWS_BODY
 console.log(JSON.stringify({ok: true, title: await page.evaluate(() => document.title), rows}));
 """
     script = script.replace("LIMIT", str(max(1, min(limit, 50))))
-    script = script.replace("QUERY", json.dumps(query))
+    script = script.replace("TERM", json.dumps(term))
     script = script.replace("ROWS_BODY", WEB_ROWS_BODY)
     return _run_ego(script)
 
@@ -529,7 +608,7 @@ console.log(JSON.stringify({ok: true, title: await page.evaluate(() => document.
 def cmd_search(args: argparse.Namespace) -> int:
     def one(acc: dict) -> None:
         if acc["channel"] == "web":
-            payload = web_search(acc, args.query, args.limit)
+            payload = web_search(acc, args.query, args.limit, args.scope)
             rows = payload.get("rows", [])
             print(f"# 命中 {len(rows)} 封（显示前 {len(rows)} 封）· {payload.get('title','')}")
             for i, row in enumerate(rows):
@@ -552,7 +631,18 @@ def cmd_codes(args: argparse.Namespace) -> int:
     """在账号里找验证码邮件并提取验证码数字。"""
     def one(acc: dict) -> None:
         if acc["channel"] == "web":
-            raise MailctlError("web 通道暂不支持提取验证码；该账号请在 Apple Mail 配置后重试")
+            # web 通道：网页搜主题 → 逐封读正文 → 字面提取（每封约 5 秒，量要小）
+            result = web_codes(acc, args.query, args.limit)
+            found = False
+            for item in result.get("items", []):
+                if not item.get("codes"):
+                    continue
+                found = True
+                print(f"{item['date'][:24]} | {item['subject'][:50]} | 验证码: {' '.join(item['codes'])}")
+            if not found:
+                print(f"在 {acc['key']} 的 {args.folder} 里没有找到含验证码的邮件"
+                      f"（按主题含「{args.query}」筛，命中 {result.get('matched', 0)} 封）")
+            return
         result = run_jxa({
             "op": "codes", "account": acc["display"], "folder": args.folder,
             "query": args.query, "limit": args.limit,
@@ -612,7 +702,14 @@ def cmd_read(args: argparse.Namespace) -> int:
 def cmd_stats(args: argparse.Namespace) -> int:
     def one(acc: dict) -> None:
         if acc["kind"] != "apple-mail":
-            raise MailctlError("web 通道不支持统计")
+            # web 通道：从 Gmail 收件箱页读收件箱总数与最新一封
+            st = web_stats(acc)
+            print(f"账号: {acc['key']}")
+            inbox = st.get("inbox")
+            print(f"文件夹 INBOX 邮件总数: {inbox if inbox is not None else '未知（页面未显示）'}")
+            if st.get("title"):
+                print(f"页面标题: {st['title']}")
+            return
         result = run_jxa({"op": "list", "account": acc["display"],
                           "folder": args.folder, "limit": 2})
         if not result.get("ok"):

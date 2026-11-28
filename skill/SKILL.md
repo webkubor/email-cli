@@ -1,7 +1,7 @@
 ---
 name: mailctl
 description: "本机多邮箱账号管理：一台 Mac 上同时有 Apple Mail 配好的几个 Gmail/Google/163 账号、Chrome 里登录的几个 Gmail，跨应用查信没有单一入口。mailctl 把『我有哪些邮箱 / 哪个邮箱最近收了什么 / 有没有某封邮件 / 验证码是多少 / 哪个文件夹有多少封』变成一条命令，可一次扫全部账号。发信走 cs mail send。触发词：邮箱、邮件、收件箱、Gmail、谷歌邮箱、验证码、订阅邮件、账单邮件、未读、哪个邮箱、邮件提醒、GitHub 通知、GitLab 通知、mailctl。"
-version: 0.2.0
+version: 0.3.0
 license: MIT
 author: webkubor
 category: devops
@@ -84,16 +84,26 @@ mailctl 不负责新建邮箱（账号设置必须在网页里点）。新账号
 
 ## 读信通道
 
-| 通道 | 覆盖账号 | 列信 | 搜信 | 读正文 | 验证码 | 标记已读 |
-|---|---|---|---|---|---|---|
-| `mail` | Apple Mail 已配置的账号 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `web` | 只在浏览器登录的账号（如 vex） | ✅ | ✅ | ✅ | ❌ | ❌ |
+| 通道 | 覆盖账号 | 列信 | 搜信 | 读正文 | 验证码 | 统计 | 标记已读 |
+|---|---|---|---|---|---|---|---|
+| `mail` | Apple Mail 已配置的账号 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `web` | 只在浏览器登录的账号（如 vex） | ✅ | ✅ | ✅ | ✅ | ✅（收件箱数） | ❌ |
 
 `mailctl accounts` 会标出每个账号走的哪条通道。
 
 web 通道的读法：先 `list` 拿到每行的 `thread=<id>`，再 `read --id N` 用它拼出会话 URL
-（`/mail/u/0/#inbox/<thread-id>`）打开取正文。Gmail 列表页与搜索结果页的 DOM 不一样，
-提取脚本带多级回退（`span.bqe` → 主题单元格去掉预览片段），但 Gmail 改版可能要重新调。
+（`/mail/u/0/#inbox/<thread-id>`）打开取正文。
+
+web 通道的搜索有两个实测出来的坑（已修，别绕过）：
+
+- Gmail 是 SPA，**只 goto 搜索 URL 不会重新渲染** —— 页面会留着上一次的收件箱行
+  （实测搜一个根本不存在的词，仍返回 50 行收件箱邮件）。必须 goto 之后 **reload 一次**。
+- 搜索默认走 Gmail 的 `subject:` 算子（`--scope sender` → `from:`，`--scope body` → 全文），
+  因为「搜正文」会把订单号、任务号一堆无关邮件也捞进来。`codes` 还会再按主题过滤一次。
+
+Gmail 列表页与搜索结果页的 DOM 不一样，提取脚本带多级回退：
+主题取 `div.y6` 容器（`span.bqe` 在部分搜索行上缺失），线程号取 `[data-legacy-thread-id]`。
+Gmail 改版可能要重新调。
 
 ## 验证码提取口径
 
@@ -111,6 +121,7 @@ web 通道的读法：先 `list` 拿到每行的 `thread=<id>`，再 `read --id 
 - `flagged`（星标）**设置会失败**（类型转换错误），mailctl 不提供星标操作。
 - `read status` 可写；`read`/`unread` 之外的动作（移动、删除）未经验证，mailctl 不提供。
 - 一次扫全部账号时耗时叠加（每个账号各自读属性），账号多时用 `--limit 1~3`。
+- **web 通道每读一封正文要开一次会话页**（约 5 秒），`codes` 在 web 账号上尤其慢，量要小。
 
 ## 发信确认
 
