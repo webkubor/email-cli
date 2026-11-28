@@ -3,6 +3,7 @@
 #
 # 装两样东西：
 #   1. CLI 本体 → ~/.local/bin/mailctl（软链到本仓，改了这边那边立刻生效）
+#      外加终端界面 → ~/.local/bin/mailtui（同一个仓，同一份数据层）
 #   2. skill 目录 → 各 Agent 的 skills 目录（软链），让 Agent 能「看见」这个能力
 #
 # 为什么 skill 挂的是**目录**而不是 SKILL.md 单文件：各 Agent 的 skill 发现逻辑
@@ -18,6 +19,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$HERE"
 CLI_SOURCE="$HERE/scripts/mailctl"
+TUI_SOURCE="$HERE/scripts/mailtui"
 SKILL_SOURCE="$REPO"
 
 # 各 Agent 的 skills 目录（相对 $HOME）。缺失的目录会被跳过而不是创建 ——
@@ -45,26 +47,33 @@ if [ ! -f "$CLI_SOURCE" ]; then
   echo "找不到 $CLI_SOURCE" >&2
   exit 1
 fi
+if [ ! -f "$TUI_SOURCE" ]; then
+  echo "找不到 $TUI_SOURCE" >&2
+  exit 1
+fi
 
 BIN_DIR="$HOME/.local/bin"
 
 install_cli() {
   mkdir -p "$BIN_DIR"
-  local target="$BIN_DIR/mailctl"
-  if [ "$MODE" = "uninstall" ]; then
-    if [ -L "$target" ] && [ "$(readlink "$target")" = "$CLI_SOURCE" ]; then
-      rm "$target"; echo "已卸载 CLI -> $target"
+  for pair in "mailctl:$CLI_SOURCE" "mailtui:$TUI_SOURCE"; do
+    local name="${pair%%:*}" source="${pair#*:}"
+    local target="$BIN_DIR/$name"
+    if [ "$MODE" = "uninstall" ]; then
+      if [ -L "$target" ] && [ "$(readlink "$target")" = "$source" ]; then
+        rm "$target"; echo "已卸载 $name -> $target"
+      fi
+      continue
     fi
-    return
-  fi
-  if [ "$MODE" = "list" ]; then
-    echo "cli -> $target"; return
-  fi
-  if [ -L "$target" ] && [ "$(readlink "$target")" = "$CLI_SOURCE" ]; then
-    echo "CLI 已安装（跳过）"; return
-  fi
-  ln -sfn "$CLI_SOURCE" "$target"
-  echo "已安装 CLI -> $target"
+    if [ "$MODE" = "list" ]; then
+      echo "$name -> $target"; continue
+    fi
+    if [ -L "$target" ] && [ "$(readlink "$target")" = "$source" ]; then
+      echo "$name 已安装（跳过）"; continue
+    fi
+    ln -sfn "$source" "$target"
+    echo "已安装 $name -> $target"
+  done
 }
 
 install_skill() {

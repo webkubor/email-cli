@@ -23,6 +23,16 @@ def load_module():
     return module
 
 
+def load_tui():
+    """把 mailtui 加载成模块（同样没有 .py 后缀）。"""
+    path = REPO / "scripts/mailtui"
+    spec = importlib.util.spec_from_loader("mailtui_under_test", loader=None)
+    module = importlib.util.module_from_spec(spec)
+    module.__file__ = str(path)
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)
+    return module
+
+
 class AccountResolutionTests(unittest.TestCase):
     def setUp(self):
         self.mc = load_module()
@@ -165,6 +175,50 @@ class WebChannelTests(unittest.TestCase):
         import inspect
         src = inspect.getsource(self.mc.web_mark)
         self.assertIn("already", src)
+
+
+class TuiTests(unittest.TestCase):
+    """TUI 的纯逻辑部分：不碰终端，只测排版与共用逻辑。"""
+
+    def setUp(self):
+        self.mc = load_module()
+        self.tui = load_tui()
+
+    def test_tui_shares_the_same_data_layer(self):
+        # TUI 必须复用 mailctl 的取数函数，不能自己再实现一套（否则两边走偏）
+        import inspect
+        src = inspect.getsource(self.tui.Tui.load_messages)
+        self.assertIn("fetch_messages", src)
+
+    def test_tui_shares_the_same_mark_logic(self):
+        import inspect
+        src = inspect.getsource(self.tui.Tui.mark_selected)
+        self.assertIn("mark_read", src)
+
+    def test_cli_and_tui_use_the_same_mark_function(self):
+        # CLI 的 mark 命令也必须走 mark_read，跟 TUI 一致
+        import inspect
+        self.assertIn("mark_read", inspect.getsource(self.mc.cmd_mark))
+
+    def test_clip_respects_cjk_width(self):
+        # 中文占两列，不能按字符数截断
+        self.assertEqual(self.tui.clip("中文", 4), "中文")
+        self.assertEqual(self.tui.clip("中文", 3), "中")
+        self.assertEqual(self.tui.clip("中文", 2), "中")
+        self.assertEqual(self.tui.clip("中文", 1), "")
+        self.assertEqual(self.tui.disp_width("中文"), 4)
+
+    def test_account_label_distinguishes_same_local_part(self):
+        # 你这几个 Gmail 的 @ 前部分都一样，标签必须能区分开
+        a1 = {"email": "webkubor@gmail.com"}
+        a2 = {"email": "webkubor@163.com"}
+        self.assertNotEqual(self.tui.account_label(a1), self.tui.account_label(a2))
+
+    def test_dump_renders_without_a_terminal(self):
+        # --dump 是非交互渲染，用来验证布局和做脚本化体检
+        import inspect
+        self.assertTrue(callable(self.tui.dump_text))
+        self.assertIn("render_text", inspect.getsource(self.tui.dump_text))
 
 
 class ParserTests(unittest.TestCase):

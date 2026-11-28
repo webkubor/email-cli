@@ -1,7 +1,7 @@
 ---
 name: mailctl
 description: "本机多邮箱账号管理：一台 Mac 上同时有 Apple Mail 配好的几个 Gmail/Google/163 账号、Chrome 里登录的几个 Gmail，跨应用查信没有单一入口。mailctl 把『我有哪些邮箱 / 哪个邮箱最近收了什么 / 有没有某封邮件 / 验证码是多少 / 哪个文件夹有多少封』变成一条命令，可一次扫全部账号。发信走 cs mail send。触发词：邮箱、邮件、收件箱、Gmail、谷歌邮箱、验证码、订阅邮件、账单邮件、未读、哪个邮箱、邮件提醒、GitHub 通知、GitLab 通知、mailctl。"
-version: 0.1.0
+version: 0.2.0
 license: MIT
 author: webkubor
 category: devops
@@ -55,6 +55,9 @@ metadata:
 | `mailctl stats [--account <A>]` | 汇总：总数、最新一封、各文件夹数量 |
 | `mailctl mark --account <A> --id <N> [--read\|--unread]` | 标记已读/未读 |
 | `mailctl send --from <A> --to <T> --subject <S> [--body B\|--body-file F] --yes` | 发信（经 cs mail send） |
+| `mailctl list --json` / `mailctl search --query <Q> --json` | 机器可读输出（Agent 用这份数据） |
+| `mailtui` | 终端界面（同一套数据层，人和 Agent 看到的是同一份） |
+| `mailtui --dump` | 非交互渲染成纯文本（体检 / 脚本用） |
 
 `--account` **可省略**：省略即遍历所有可读账号，每个账号前打印 `## <账号>（通道）` 分隔；
 单个账号失败不打断其他账号，失败项在末尾汇总。给了 `--account` 就是精确匹配，行为与旧版一致。
@@ -69,6 +72,7 @@ mailctl list --limit 3              # 每个账号最近收了什么（不带 --
 mailctl search --query GitLab       # 全部账号里搜
 mailctl codes --query 验证码        # 全部账号里找最近的验证码
 mailctl read --account vex@example.com --id 0   # 读某封正文
+mailtui                             # 打开终端界面（不想记命令就用它）
 ```
 
 自然语言也能用：直接说「帮我看下邮箱里有没有 GitHub 的通知」「邮箱里有验证码吗」，
@@ -127,6 +131,22 @@ web 通道标记已读/未读走了 5 轮才做对，坑都在这（已修，别
   所以点完必须校验 `aria-checked`，没勾上才补点一次。
 - **判据用侧栏未读数**（`a[aria-label]` 形如「“收件箱”中有 N 封未读邮件」），**不要用行 class**：
   实测 50 行里 `zE`=39、`yO`=11，跟真实未读数对不上。
+
+## 终端界面
+
+`mailtui` 是 CLI 的终端界面，跟 CLI **共用同一套数据层**（`fetch_messages` /
+`fetch_body` / `mark_read`）——所以「界面上看到的」和「命令输出的」永远是同一份，
+不会出现两套实现走偏。Agent 用 `mailctl ... --json` 拿到的也是这份。
+
+快捷键：`↑↓`/`jk` 选择，`Enter` 读正文，`/` 搜索，`a`/`1-9` 切账号，`m` 标记已读，
+`r` 刷新，`q` 退出。
+
+两条实测的坑：
+
+- **账号标签不能只取 `@` 前的部分** —— 你这几个 Gmail 的本地部分都叫 `webkubor`，
+  三个标签会一模一样。所以标签用「本地部分@域名首段」（`webkub@gmail` / `panchu@gmail`）。
+- **列表用两行布局**（第一行主题、第二行发件人+日期）—— 单行布局下主题只剩十几个字，
+  邮件主题一长就看不出是什么信。
 
 ## 验证码提取口径
 

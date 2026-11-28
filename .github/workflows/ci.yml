@@ -26,7 +26,7 @@ jobs:
         run: |
           set -e
           bash -n install.sh
-          python3 -m py_compile scripts/mailctl
+          python3 -m py_compile scripts/mailctl scripts/mailtui
           echo "✓ 语法通过"
 
       - name: 文档完整性

@@ -615,7 +615,69 @@ def _list_one(acc: dict, args: argparse.Namespace) -> None:
         print(f"[{item['index']}] {item['date'][:24]} | {item['sender'][:30]} | {item['subject']}")
 
 
+def fetch_messages(acc: dict, folder: str = "INBOX", limit: int = 20,
+                   query: str | None = None, scope: str = "subject") -> list[dict]:
+    """取一封一封的邮件（统一的行结构）。CLI 和 TUI 都走这个函数，保证两边看到的数据一样。
+
+    行结构：{"index", "date", "sender", "subject", "read", "body", "account", "channel"}
+    web 通道拿不到 read 状态（read=None），也没有 body（body=""）—— 要正文走 fetch_body。
+    """
+    if acc["channel"] == "web":
+        if query:
+            rows = web_search(acc, query, limit, scope).get("rows", [])
+        else:
+            rows = web_list(acc, limit).get("rows", [])
+        return [{
+            "index": i,
+            "date": r.get("date", ""),
+            "sender": r.get("sender", ""),
+            "subject": r.get("subject", ""),
+            "read": None,
+            "body": "",
+            "threadId": r.get("threadId", ""),
+            "account": acc["key"],
+            "channel": acc["channel"],
+        } for i, r in enumerate(rows)]
+    payload = {
+        "op": "search" if query else "list",
+        "account": acc["display"], "folder": folder,
+        "limit": limit,
+    }
+    if query:
+        payload["query"] = query
+        payload["scope"] = scope
+    result = run_jxa(payload)
+    if not result.get("ok"):
+        raise MailctlError(result.get("error", "未知错误"))
+    return [{
+        "index": item["index"],
+        "date": item.get("date", ""),
+        "sender": item.get("sender", ""),
+        "subject": item.get("subject", ""),
+        "read": item.get("read"),
+        "body": item.get("content", ""),
+        "account": acc["key"],
+        "channel": acc["channel"],
+    } for item in result.get("items", [])]
+
+
+def fetch_body(acc: dict, row: dict) -> str:
+    """取一封邮件的正文。mail 通道直接用行里的 body；web 通道要再开一次会话页。"""
+    if acc["channel"] == "web":
+        return web_read(acc, row.get("threadId", "")).get("body", "")
+    return row.get("body", "")
+
+
 def cmd_list(args: argparse.Namespace) -> int:
+    if getattr(args, "json", False):
+        out = []
+        for acc in _targets(collect_accounts(), args.account):
+            try:
+                out.extend(fetch_messages(acc, args.folder, args.limit))
+            except MailctlError as exc:
+                out.append({"error": f"{acc['key']}: {exc}", "account": acc["key"]})
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
     return _each(args, lambda acc: _list_one(acc, args))
 
 
@@ -655,6 +717,16 @@ console.log(JSON.stringify({ok: true, title: await page.evaluate(() => document.
 
 
 def cmd_search(args: argparse.Namespace) -> int:
+    if getattr(args, "json", False):
+        out = []
+        for acc in _targets(collect_accounts(), args.account):
+            try:
+                out.extend(fetch_messages(acc, args.folder, args.limit, args.query, args.scope))
+            except MailctlError as exc:
+                out.append({"error": f"{acc['key']}: {exc}", "account": acc["key"]})
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
     def one(acc: dict) -> None:
         if acc["channel"] == "web":
             payload = web_search(acc, args.query, args.limit, args.scope)
@@ -871,21 +943,16 @@ if (!target) {
     return _run_ego(script)
 
 
-def cmd_mark(args: argparse.Namespace) -> int:
-    acc = resolve_account(collect_accounts(), args.account)
+def mark_read(acc: dict, message_id: int, read: bool = True, folder: str = "INBOX") -> dict:
+    """标记某封邮件已读/未读。mail 与 web 两条通道都支持 —— CLI 与 TUI 共用这个函数。
+
+    返回 {"ok", "already", "read", "unreadBefore", "unreadAfter"}
+    """
     if acc["kind"] != "apple-mail":
-        result = web_mark(acc, args.id, args.read)
+        result = web_mark(acc, message_id, read)
         if not result.get("ok"):
             raise MailctlError(result.get("error", "web 通道标记失败"))
-        before, after = result.get("unreadBefore"), result.get("unreadAfter")
-        state = "已读" if args.read else "未读"
-        if result.get("already"):
-            print(f"第 {args.id} 封本来就是{state}，无需改动"
-                  f"（收件箱未读 {before}）")
-            return 0
-        print(f"第 {args.id} 封已标记为{state}"
-              f"（收件箱未读 {before} → {after}）")
-        return 0
+        return result
     script = Path("/tmp/mailctl-mark.jxa")
     script.write_text(
         r"""
@@ -903,8 +970,8 @@ function run(argv) {
     )
     proc = subprocess.run(
         ["osascript", "-l", "JavaScript", str(script),
-         json.dumps({"account": acc["display"], "folder": args.folder,
-                     "id": args.id, "read": args.read})],
+         json.dumps({"account": acc["display"], "folder": folder,
+                     "id": message_id, "read": read})],
         capture_output=True,
         text=True,
         timeout=int(os.environ.get("MAILCTL_TIMEOUT", "300")),
@@ -912,7 +979,22 @@ function run(argv) {
     if proc.returncode != 0:
         raise MailctlError(f"标记失败: {proc.stderr.strip()}")
     payload = json.loads(proc.stdout)
-    print(f"第 {args.id} 封已标记为{'已读' if args.read else '未读'}（当前 readStatus={payload.get('readStatus')}）")
+    return {"ok": True, "already": False, "read": payload.get("readStatus")}
+
+
+def cmd_mark(args: argparse.Namespace) -> int:
+    acc = resolve_account(collect_accounts(), args.account)
+    result = mark_read(acc, args.id, args.read, args.folder)
+    state = "已读" if args.read else "未读"
+    if result.get("already"):
+        print(f"第 {args.id} 封本来就是{state}，无需改动"
+              f"（收件箱未读 {result.get('unreadBefore')}）")
+        return 0
+    if acc["kind"] != "apple-mail":
+        before, after = result.get("unreadBefore"), result.get("unreadAfter")
+        print(f"第 {args.id} 封已标记为{state}（收件箱未读 {before} → {after}）")
+        return 0
+    print(f"第 {args.id} 封已标记为{state}（当前 readStatus={result.get('read')}）")
     return 0
 
 
@@ -969,6 +1051,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--account", help="省略则所有账号各列几条")
     p.add_argument("--folder", default="INBOX")
     p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--json", action="store_true", help="输出 JSON（TUI / Agent 用同一份数据）")
     p.set_defaults(func=cmd_list)
 
     p = sub.add_parser("search", help="搜索邮件")
@@ -977,6 +1060,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--scope", choices=["subject", "sender", "body"], default="subject")
     p.add_argument("--folder", default="INBOX")
     p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--json", action="store_true", help="输出 JSON（TUI / Agent 用同一份数据）")
     p.set_defaults(func=cmd_search)
 
     p = sub.add_parser("codes", help="找验证码邮件并提取验证码")

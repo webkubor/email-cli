@@ -34,12 +34,48 @@ git clone git@github.com:webkubor/email-cli.git ~/dev/devtools/email-cli
 cd ~/dev/devtools/email-cli && ./install.sh
 ```
 
-装两样：`~/.local/bin/mailctl`（CLI 本体，软链）+
+装两样：`~/.local/bin/mailctl`（CLI 本体，软链）+ `~/.local/bin/mailtui`（终端界面，软链）+
 各 Agent 的 skills 目录（skill 文档，软链）。
 
 ```bash
 mailctl accounts          # 看看装好了没有
+mailtui                   # 打开终端界面
 ```
+
+## 终端界面
+
+不想记命令就直接跑 `mailtui`：
+
+```
+ mailctl · 邮箱管家                                4 个账号 · 3 Gmail
+●webkub@gmail ○webkub@163 ○panchu@gmail ○museav@gmail [Apple Mail]
+─────────────────────────────────────────────────────────────────
+ 邮件(12)    正文
+▶ ● In Vegas December 1-3? Join Cloudflare's Region: Earth
+    Cloudflare <em@em1.c>   Sat Nov 28 2026
+  ● mailcase-deletion_scheduled-89143559 | Project scheduled
+    GitLab <notifications@git>   Sat Nov 28 2026
+  · 1 new project available to import
+    Vercel <notifications@vercel>   Sat Nov 28 2026
+─────────────────────────────────────────────────────────────────
+ ↑↓/jk 选择  Enter 正文  / 搜索  a 切账号  m 标记已读  r 刷新  q 退出
+```
+
+| 键 | 做什么 |
+|---|---|
+| `↑` `↓` / `j` `k` | 选邮件 |
+| `Enter` | 打开正文 |
+| `/` | 搜索（回车执行，Esc 取消） |
+| `a` / `1`-`9` | 切换账号 |
+| `m` | 标记已读 |
+| `r` | 刷新 |
+| `q` | 退出 |
+
+**TUI 和 CLI 是同一套数据**：界面调用的是 CLI 的 `fetch_messages` / `mark_read`，
+所以「界面上看到的」和「命令输出的」永远是同一份。Agent 用 `mailctl ... --json`
+拿到的也是这份数据。
+
+非交互体检：`mailtui --dump` 把界面渲染成纯文本（不开终端也能看布局）。
 
 ## 用法
 
@@ -51,6 +87,7 @@ mailctl codes --query 验证码        # 所有账号里找验证码
 mailctl read --account <邮箱> --id 0  # 读某封正文
 mailctl stats                       # 各账号收件箱统计
 mailctl mark --account <邮箱> --id 0 --read   # 标记已读/未读
+mailctl list --json                 # 机器可读输出（TUI / Agent 用同一份数据）
 mailctl send --from <A> --to <T> --subject <S> --body <B> --yes   # 发信（走 cs mail send）
 ```
 

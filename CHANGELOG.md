@@ -2,6 +2,20 @@
 
 All notable changes to email-cli.
 
+## [0.2.0] - 2026-11-28
+
+- **新增终端界面 `mailtui`**（`scripts/mailtui`）：账号标签栏 + 邮件列表 + 正文双栏。
+  - 与 CLI **共用同一套数据层**（`fetch_messages` / `fetch_body` / `mark_read`），
+    人看的和 Agent 拿的是同一份数据；`mailctl list/search --json` 输出同一份。
+  - 快捷键：`↑↓`/`jk` 选择、`Enter` 读正文、`/` 搜索、`a`/`1-9` 切账号、
+    `m` 标记已读、`r` 刷新、`q` 退出。
+  - `mailtui --dump` 非交互渲染成纯文本，用来验证布局和做脚本化体检。
+  - 纯标准库 curses，零依赖。
+- **CLI 加 `--json`**：`list` / `search` 输出机器可读格式。
+- **抽出共用数据层** `fetch_messages` / `fetch_body` / `mark_read`，
+  CLI 与 TUI 走同一份实现。
+- 安装器同时装 `~/.local/bin/mailtui`。
+
 ## [0.1.0] - 2026-11-28
 
 - **首次发布**：从 dotfiles 仓独立成仓（`gitlab.com/webkubor/dotfiles` → `email-cli`）。
