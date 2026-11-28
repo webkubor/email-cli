@@ -31,6 +31,14 @@ description: 多邮箱账号管理 CLI：列出 Apple Mail 与 Chrome 已登录�
 
 `--account` 可写邮箱全名、邮箱前缀（`kubor`、`vex`）或 Apple Mail 里的账户名（`谷歌`）。
 
+## 接入新账号
+
+mailctl 不负责新建邮箱（账号设置必须在网页里点）。新账号接入后：
+
+- **要在 mailctl 里能读**：在 Apple Mail「账户」里加这个邮箱（IMAP），之后 `mailctl accounts` 会自动看到它。
+- **只要能列信就够**：Chrome 里登录该账号即可，mailctl 走 web 通道自动识别。
+- 两种方式都不生效时，mailctl 不会假装支持 —— 会明确报「找不到账号」。
+
 ## 读信通道
 
 | 通道 | 覆盖账号 | 说明 |
