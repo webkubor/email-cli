@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""
+mailctl · 多邮箱账号管理 CLI（Apple Mail + Chrome 已登录 Google 账号）。
+
+职责：清点账号、按账号列信/搜信/读正文/标记已读、文件夹统计、统计摘要。
+发信不在本脚本内（走 cs mail send），见 SKILL.md。
+
+边界：
+- 读信通道 1 = Apple Mail（AppleScript/JXA，走系统邮箱，无需凭据）
+- 读信通道 2 = Chrome 已登录但未配 IMAP 的账号（ego-browser 打开 Gmail 网页，只能列不能读正文）
+- 不做：星标、移动、删除、改账号设置（Gmail 的 flagged 属性写入实测报类型转换错误）
+
+依赖：python3（标准库）、osascript、ego-browser（仅 web 通道需要）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+CHROME_SUPPORT = Path.home() / "Library/Application Support/Google/Chrome"
+
+# Apple Mail 里读一个 mailbox 前 N 封邮件的 JXA。
+# whose() 过滤走服务端索引（毫秒级）；但读每封的属性是逐封懒加载（约 2-3 秒一封），
+# 所以「先筛后读 + 限制条数」是唯一不慢的顺序。
+JXA = r"""
+const Mail = Application('Mail');
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+  const out = {ok: true};
+  try {
+    const acc = Mail.accounts.byName(req.account);
+    if (!acc) { out.ok = false; out.error = 'account-not-found: ' + req.account; return JSON.stringify(out); }
+    const mb = acc.mailboxes.byName(req.folder || 'INBOX');
+    if (!mb) { out.ok = false; out.error = 'mailbox-not-found: ' + req.folder; return JSON.stringify(out); }
+    const all = mb.messages;
+    const total = all.length;
+
+    if (req.op === 'folders') {
+      const boxes = [];
+      for (const m of acc.mailboxes()) {
+        let n = null;
+        try { n = m.messages.length; } catch (e) { n = null; }
+        boxes.push({name: m.name(), count: n});
+      }
+      out.folders = boxes;
+      return JSON.stringify(out);
+    }
+
+    let pool = all;
+    if (req.op === 'search') {
+      const key = req.scope === 'sender' ? 'sender' : (req.scope === 'body' ? 'content' : 'subject');
+      const filter = {};
+      filter[key] = {_contains: req.query};
+      try {
+        pool = all.whose(filter);
+      } catch (e) {
+        out.ok = false; out.error = 'search-failed: ' + String(e); return JSON.stringify(out);
+      }
+      out.matched = pool.length;
+    }
+
+    const limit = Math.max(0, Math.min(req.limit || 10, 50));
+    const items = [];
+    const n = Math.min(pool.length, limit);
+    for (let i = 0; i < n; i++) {
+      const m = pool[i];
+      const item = {index: i};
+      try { item.subject = m.subject(); } catch (e) { item.subject = ''; }
+      try { item.sender = m.sender(); } catch (e) { item.sender = ''; }
+      try { item.date = m.dateReceived().toString(); } catch (e) { item.date = ''; }
+      try { item.read = m.readStatus(); } catch (e) { item.read = null; }
+      try { item.content = m.content().toString(); } catch (e) { item.content = ''; }
+      items.push(item);
+    }
+    out.total = total;
+    out.items = items;
+    return JSON.stringify(out);
+  } catch (e) {
+    out.ok = false; out.error = String(e);
+    return JSON.stringify(out);
+  }
+}
+"""
+
+
+class MailctlError(RuntimeError):
+    """mailctl 的可读错误，直接展示给用户。"""
+
+
+def run_jxa(payload: dict) -> dict:
+    """跑一段 JXA 并解析回 JSON。"""
+    script = Path(os.environ.get("MAILCTL_JXA", "")) if os.environ.get("MAILCTL_JXA") else None
+    if script is None:
+        script = Path("/tmp/mailctl-runtime.jxa")
+        script.write_text(JXA, encoding="utf-8")
+    proc = subprocess.run(
+        ["osascript", "-l", "JavaScript", str(script), json.dumps(payload)],
+        capture_output=True,
+        text=True,
+        timeout=int(os.environ.get("MAILCTL_TIMEOUT", "300")),
+    )
+    if proc.returncode != 0:
+        raise MailctlError(f"osascript 失败: {proc.stderr.strip() or proc.stdout.strip()}")
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise MailctlError(f"JXA 返回非 JSON: {proc.stdout[:200]}") from exc
+
+
+def chrome_accounts() -> list[dict]:
+    """从 Chrome 的 Local State / 各 profile Preferences 读出已登录的 Google 账号。"""
+    accounts: list[dict] = []
+    local_state = CHROME_SUPPORT / "Local State"
+    if local_state.exists():
+        try:
+            data = json.loads(local_state.read_text(encoding="utf-8"))
+            cache = data.get("profile", {}).get("info_cache", {})
+            for profile, info in cache.items():
+                if info.get("user_name"):
+                    accounts.append({
+                        "email": info.get("user_name"),
+                        "name": info.get("name"),
+                        "profile": profile,
+                        "source": "chrome",
+                    })
+        except (json.JSONDecodeError, OSError):
+            pass
+    for prefs in sorted(CHROME_SUPPORT.glob("*/Preferences")):
+        try:
+            data = json.loads(prefs.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        for info in data.get("account_info") or []:
+            if not info.get("email"):
+                continue
+            if any(a["email"] == info["email"] and a["profile"] == prefs.parent.name for a in accounts):
+                continue
+            accounts.append({
+                "email": info["email"],
+                "name": info.get("full_name"),
+                "profile": prefs.parent.name,
+                "source": "chrome",
+            })
+    return accounts
+
+
+def apple_accounts() -> list[dict]:
+    """列出 Apple Mail 已配置的账户（含文件夹与邮件数）。"""
+    payload = {"op": "folders", "account": None}
+    # 账户名未知时先枚举
+    script = Path("/tmp/mailctl-accounts.jxa")
+    script.write_text(
+        r"""
+const Mail = Application('Mail');
+function run(argv) {
+  const out = [];
+  for (const a of Mail.accounts()) {
+    const rec = {name: a.name(), user: a.userName(), enabled: a.enabled()};
+    try { rec.type = a.accountType(); } catch (e) {}
+    try { rec.server = a.serverName(); } catch (e) {}
+    try { rec.port = a.port(); } catch (e) {}
+    const boxes = [];
+    for (const m of a.mailboxes()) {
+      let n = null;
+      try { n = m.messages.length; } catch (e) {}
+      boxes.push({name: m.name(), count: n});
+    }
+    rec.folders = boxes;
+    out.push(rec);
+  }
+  return JSON.stringify(out);
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        ["osascript", "-l", "JavaScript", str(script)],
+        capture_output=True,
+        text=True,
+        timeout=int(os.environ.get("MAILCTL_TIMEOUT", "300")),
+    )
+    if proc.returncode != 0:
+        raise MailctlError(f"读取 Apple Mail 失败: {proc.stderr.strip()}")
+    return json.loads(proc.stdout)
+
+
+def is_gmail(email: str) -> bool:
+    return email.lower().endswith("@gmail.com") or email.lower().endswith("@googlemail.com")
+
+
+def collect_accounts() -> list[dict]:
+    """合并 Apple Mail 与 Chrome 两侧的账号，标出读信通道。"""
+    accounts: list[dict] = []
+    for acc in apple_accounts():
+        email = acc.get("user") or acc.get("name") or ""
+        accounts.append({
+            "key": email or acc["name"],
+            "email": email,
+            "display": acc["name"],
+            "kind": "apple-mail",
+            "gmail": is_gmail(email),
+            "enabled": acc.get("enabled", True),
+            "server": acc.get("server"),
+            "port": acc.get("port"),
+            "folders": acc.get("folders", []),
+            "channel": "mail",
+            "chrome_profile": None,
+        })
+    for acc in chrome_accounts():
+        email = acc["email"]
+        existing = next((a for a in accounts if a["email"] == email), None)
+        if existing:
+            existing["chrome_profile"] = acc["profile"]
+            continue
+        accounts.append({
+            "key": email,
+            "email": email,
+            "display": acc.get("name") or email,
+            "kind": "chrome-only",
+            "gmail": is_gmail(email),
+            "enabled": True,
+            "server": None,
+            "port": None,
+            "folders": [],
+            "channel": "web",
+            "chrome_profile": acc["profile"],
+        })
+    return accounts
+
+
+def resolve_account(accounts: list[dict], wanted: str) -> dict:
+    """按邮箱全名 / 前缀 / Apple Mail 账户名定位账号；命中多个时报错让调用方写全。"""
+    if not wanted:
+        raise MailctlError("必须指定 --account")
+    exact = [a for a in accounts if a["email"] == wanted or a["key"] == wanted]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise MailctlError(f"账号 {wanted} 命中多个: {[a['key'] for a in exact]}")
+    partial = [a for a in accounts if wanted.lower() in (a["key"] or "").lower()]
+    if len(partial) == 1:
+        return partial[0]
+    if len(partial) > 1:
+        raise MailctlError(f"账号 {wanted} 命中多个: {[a['key'] for a in partial]}，请写完整地址")
+    known = ", ".join(a["key"] for a in accounts)
+    raise MailctlError(f"找不到账号 {wanted}。已知账号: {known}")
+
+
+def web_list(account: dict, limit: int) -> dict:
+    """web 通道：用 ego-browser 打开 Gmail 网页列最近邮件（只能列，不能读正文）。"""
+    if not shutil.which("ego-browser"):
+        raise MailctlError("web 通道需要 ego-browser，未找到")
+    script = r"""
+const task = await taskSpace("mailctl");
+const page = task.page("p1");
+await page.goto("https://mail.google.com/mail/u/0/#inbox");
+await new Promise(r => setTimeout(r, 4000));
+const rows = await page.evaluate(() => {
+  const out = [];
+  for (const tr of document.querySelectorAll("tr.zA")) {
+    const tds = tr.querySelectorAll("td");
+    if (tds.length < 8) continue;
+    // Gmail 列表行：td[3]=发件人, td[4] 内 span.bqe=主题, td[7]=日期
+    const sender = (tr.querySelector("span.zF") || tds[3]).innerText.replace(/\s+/g, " ").trim();
+    const subjectEl = tr.querySelector("span.bqe") || tds[4].querySelector("span.y2") || tds[4];
+    const subject = subjectEl.innerText.replace(/\s+/g, " ").trim();
+    const date = (tr.querySelector("span.xW") || tds[7]).innerText.replace(/\s+/g, " ").trim();
+    out.push({sender, subject, date});
+  }
+  return out.slice(0, LIMIT);
+});
+console.log(JSON.stringify({ok: true, title: await page.evaluate(() => document.title), rows}));
+"""
+    script = script.replace("LIMIT", str(max(1, min(limit, 50))))
+    proc = subprocess.run(
+        ["ego-browser", "nodejs", "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=int(os.environ.get("MAILCTL_TIMEOUT", "300")),
+    )
+    if proc.returncode != 0:
+        raise MailctlError(f"ego-browser 失败: {(proc.stderr or proc.stdout).strip()[:300]}")
+    # ego-browser 把脚本的 JSON 结果写到 stderr（stdout 为空），两处都扫一遍
+    payload = None
+    for stream in (proc.stdout, proc.stderr):
+        for line in (stream or "").splitlines():
+            line = line.strip()
+            if line.startswith("{") and '"ok"' in line:
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+    if payload is None:
+        raise MailctlError(f"ego-browser 输出无法解析: {(proc.stdout or proc.stderr)[:300]}")
+    return payload
+
+
+def print_accounts(accounts: list[dict]) -> None:
+    print(f"{'账号':<34} {'类型':<11} {'通道':<6} {'Gmail':<6} 说明")
+    print("-" * 92)
+    for acc in accounts:
+        note = ""
+        if acc["kind"] == "apple-mail":
+            inbox = next((f["count"] for f in acc["folders"] if f["name"] == "INBOX"), None)
+            note = f"Apple Mail 已配置，收件箱 {inbox} 封"
+            if acc.get("chrome_profile"):
+                note += f"；Chrome profile {acc['chrome_profile']} 亦已登录"
+        else:
+            note = f"仅浏览器登录（Chrome profile {acc['chrome_profile']}），可列信、不可读正文"
+        print(
+            f"{acc['key']:<34} {acc['kind']:<11} {acc['channel']:<6} "
+            f"{'是' if acc['gmail'] else '否':<6} {note}"
+        )
+    gmail = [a for a in accounts if a["gmail"]]
+    print("-" * 92)
+    print(f"合计 {len(accounts)} 个账号，其中 Gmail {len(gmail)} 个")
+
+
+def cmd_accounts(args: argparse.Namespace) -> int:
+    accounts = collect_accounts()
+    if args.json:
+        print(json.dumps(accounts, ensure_ascii=False, indent=2))
+        return 0
+    print_accounts(accounts)
+    return 0
+
+
+def cmd_folders(args: argparse.Namespace) -> int:
+    acc = resolve_account(collect_accounts(), args.account)
+    if acc["kind"] != "apple-mail":
+        raise MailctlError(f"{acc['key']} 未在 Apple Mail 配置，web 通道只支持列信，不支持文件夹")
+    result = run_jxa({"op": "folders", "account": acc["display"], "folder": args.folder})
+    if not result.get("ok"):
+        raise MailctlError(result.get("error", "未知错误"))
+    for box in result["folders"]:
+        print(f"{box['name']:<20} {box['count']}")
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    acc = resolve_account(collect_accounts(), args.account)
+    if acc["channel"] == "web":
+        payload = web_list(acc, args.limit)
+        print(f"# {payload.get('title', '')}")
+        for i, row in enumerate(payload.get("rows", [])):
+            print(f"[{i}] {row.get('date','')} | {row.get('sender','')} | {row.get('subject','')}")
+        return 0
+    result = run_jxa({
+        "op": "list", "account": acc["display"], "folder": args.folder, "limit": args.limit,
+    })
+    if not result.get("ok"):
+        raise MailctlError(result.get("error", "未知错误"))
+    for item in result["items"]:
+        print(f"[{item['index']}] {item['date'][:24]} | {item['sender'][:30]} | {item['subject']}")
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    acc = resolve_account(collect_accounts(), args.account)
+    if acc["channel"] == "web":
+        raise MailctlError("web 通道暂不支持搜索；该账号请在浏览器里搜，或先在 Apple Mail 配置")
+    result = run_jxa({
+        "op": "search", "account": acc["display"], "folder": args.folder,
+        "query": args.query, "scope": args.scope, "limit": args.limit,
+    })
+    if not result.get("ok"):
+        raise MailctlError(result.get("error", "未知错误"))
+    print(f"# 命中 {result.get('matched', 0)} 封（显示前 {len(result['items'])} 封）")
+    for item in result["items"]:
+        print(f"[{item['index']}] {item['date'][:24]} | {item['sender'][:30]} | {item['subject']}")
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    acc = resolve_account(collect_accounts(), args.account)
+    if acc["channel"] == "web":
+        raise MailctlError("web 通道只能列信，读正文请在浏览器打开")
+    result = run_jxa({
+        "op": "list", "account": acc["display"], "folder": args.folder,
+        "limit": args.id + 1,
+    })
+    if not result.get("ok"):
+        raise MailctlError(result.get("error", "未知错误"))
+    items = result["items"]
+    if args.id >= len(items):
+        raise MailctlError(f"序号 {args.id} 超出范围（该文件夹可见 {len(items)} 封）")
+    item = items[args.id]
+    print(f"主题: {item.get('subject','')}")
+    print(f"发件人: {item.get('sender','')}")
+    print(f"时间: {item.get('date','')}")
+    print("-" * 60)
+    print(item.get("content", "")[: args.max_chars])
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    acc = resolve_account(collect_accounts(), args.account)
+    if acc["kind"] != "apple-mail":
+        raise MailctlError("web 通道不支持统计")
+    result = run_jxa({"op": "list", "account": acc["display"], "folder": args.folder, "limit": 2})
+    if not result.get("ok"):
+        raise MailctlError(result.get("error", "未知错误"))
+    items = result["items"]
+    print(f"账号: {acc['key']}")
+    print(f"文件夹 {args.folder} 邮件总数: {result.get('total', 0)}")
+    if items:
+        print(f"最新一封: {items[0]['date'][:24]} | {items[0]['subject'][:60]}")
+    for box in acc["folders"]:
+        if box["name"] in ("INBOX", "所有邮件", "垃圾邮件", "草稿", "已发邮件"):
+            print(f"  {box['name']}: {box['count']}")
+    return 0
+
+
+def cmd_mark(args: argparse.Namespace) -> int:
+    acc = resolve_account(collect_accounts(), args.account)
+    if acc["kind"] != "apple-mail":
+        raise MailctlError("web 通道不支持标记")
+    script = Path("/tmp/mailctl-mark.jxa")
+    script.write_text(
+        r"""
+const Mail = Application('Mail');
+function run(argv) {
+  const req = JSON.parse(argv[0]);
+  const acc = Mail.accounts.byName(req.account);
+  const mb = acc.mailboxes.byName(req.folder);
+  const m = mb.messages[req.id];
+  m.readStatus = req.read;
+  return JSON.stringify({ok: true, readStatus: m.readStatus()});
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        ["osascript", "-l", "JavaScript", str(script),
+         json.dumps({"account": acc["display"], "folder": args.folder,
+                     "id": args.id, "read": args.read})],
+        capture_output=True,
+        text=True,
+        timeout=int(os.environ.get("MAILCTL_TIMEOUT", "300")),
+    )
+    if proc.returncode != 0:
+        raise MailctlError(f"标记失败: {proc.stderr.strip()}")
+    payload = json.loads(proc.stdout)
+    print(f"第 {args.id} 封已标记为{'已读' if args.read else '未读'}（当前 readStatus={payload.get('readStatus')}）")
+    return 0
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    body = args.body
+    if args.body_file:
+        body = Path(args.body_file).read_text(encoding="utf-8")
+    if not body:
+        raise MailctlError("必须提供 --body 或 --body-file")
+    html_file = Path("/tmp/mailctl-send.html")
+    html_file.write_text(f"<pre>{body}</pre>", encoding="utf-8")
+    cmd = [
+        "cs", "mail", "send",
+        "--from", args.sender,
+        "--to", args.to,
+        "--subject", args.subject,
+        "--html-file", str(html_file),
+    ]
+    if args.cc:
+        cmd += ["--cc", args.cc]
+    if not args.yes:
+        print("预览（尚未发送）：")
+        print(f"  发件: {args.sender}")
+        print(f"  收件: {args.to}" + (f"  抄送: {args.cc}" if args.cc else ""))
+        print(f"  主题: {args.subject}")
+        print(f"  正文: {body[:200]}")
+        print()
+        print("确认发送请加 --yes 重跑同一条命令。")
+        return 0
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="mailctl", description="多邮箱账号管理 CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("accounts", help="清点所有邮箱账号")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_accounts)
+
+    p = sub.add_parser("folders", help="列出某账号的文件夹")
+    p.add_argument("--account", required=True)
+    p.add_argument("--folder", default="INBOX")
+    p.set_defaults(func=cmd_folders)
+
+    p = sub.add_parser("list", help="列最近邮件")
+    p.add_argument("--account", required=True)
+    p.add_argument("--folder", default="INBOX")
+    p.add_argument("--limit", type=int, default=10)
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("search", help="搜索邮件")
+    p.add_argument("--account", required=True)
+    p.add_argument("--query", required=True)
+    p.add_argument("--scope", choices=["subject", "sender", "body"], default="subject")
+    p.add_argument("--folder", default="INBOX")
+    p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("read", help="读某封邮件正文")
+    p.add_argument("--account", required=True)
+    p.add_argument("--id", type=int, required=True)
+    p.add_argument("--folder", default="INBOX")
+    p.add_argument("--max-chars", type=int, default=4000)
+    p.set_defaults(func=cmd_read)
+
+    p = sub.add_parser("stats", help="账号邮件统计")
+    p.add_argument("--account", required=True)
+    p.add_argument("--folder", default="INBOX")
+    p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("mark", help="标记已读/未读")
+    p.add_argument("--account", required=True)
+    p.add_argument("--id", type=int, required=True)
+    p.add_argument("--folder", default="INBOX")
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--read", dest="read", action="store_true")
+    group.add_argument("--unread", dest="read", action="store_false")
+    p.set_defaults(func=cmd_mark)
+
+    p = sub.add_parser("send", help="发信（经 cs mail send）")
+    p.add_argument("--from", dest="sender", required=True)
+    p.add_argument("--to", required=True)
+    p.add_argument("--cc")
+    p.add_argument("--subject", required=True)
+    p.add_argument("--body")
+    p.add_argument("--body-file")
+    p.add_argument("--yes", action="store_true", help="确认发送")
+    p.set_defaults(func=cmd_send)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except MailctlError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
