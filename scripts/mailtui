@@ -239,7 +239,8 @@ class Tui:
                 attr = curses.color_pair(C_SEL) | curses.A_REVERSE
                 sub_attr = curses.color_pair(C_SEL)
             else:
-                attr = curses.color_pair(C_OK) | curses.A_BOLD if m.get("read") is False else 0
+                # 未读用黄色（跟 CLI 的 warn 一致）；已读用默认色
+                attr = curses.color_pair(C_WARN) | curses.A_BOLD if m.get("read") is False else 0
                 sub_attr = curses.color_pair(C_DIM)
             safe_addstr(self.win, y, 0, clip(f" {mark} {subj}", width - 1), attr)
             safe_addstr(self.win, y + 1, 2, clip(f"{sender}  {date}", width - 3), sub_attr)
@@ -389,42 +390,57 @@ def dump_text(mc, account_filter: str = "", query: str = "") -> str:
 
 
 def render_text(tui, width: int, height: int) -> str:
-    """把 Tui 的绘制逻辑渲染成纯文本行（跟 curses 版共用同一套布局判断）。"""
+    """把 Tui 的绘制逻辑渲染成纯文本行（跟 curses 版共用同一套布局判断）。
+
+    颜色跟 curses 版一致（复用 mailctl 的 COLOR 表）—— 静态渲染必须长得跟真终端
+    一样，否则「dump 看着好、真跑不好看」，调试就失去意义了。
+    """
+    mc = tui.mc
     lines = []
     acc = tui.current_account()
     gmail = sum(1 for a in tui.accounts if a.get("gmail"))
+
+    def cc(text, name):
+        return mc.c(text, name, True)
+
     title = " mailctl · 邮箱管家 "
-    lines.append(title + " " * max(0, width - disp_width(title) - len(str(len(tui.accounts))) - 20)
-               + f"{len(tui.accounts)} 个账号 · {gmail} Gmail")
+    info = f"{len(tui.accounts)} 个账号 · {gmail} Gmail"
+    gap = max(1, width - disp_width(title) - disp_width(info) - 1)
+    lines.append(cc(title, "accent") + " " * gap + cc(info, "dim"))
+
     bar = []
     for i, a in enumerate(tui.accounts):
         mark = "●" if i == tui.account_index else "○"
-        bar.append(f"{mark}{account_label(a)}")
+        cell = f"{mark} {account_label(a)}"
+        bar.append(cc(cell, "accent") if i == tui.account_index else cc(cell, "sub"))
     chan = ""
     if acc:
         chan = " [Apple Mail]" if acc["channel"] == "mail" else " [浏览器]"
-    lines.append(" ".join(bar) + chan)
-    lines.append("─" * (width - 1))
+    lines.append("  " + "  ".join(bar) + cc(chan, "dim"))
+    lines.append(cc("─" * (width - 1), "dim"))
 
     list_w = min(62, max(38, width // 2))
     list_top = 3
     list_h = height - list_top - 3
-    lines.append(" 邮件" + f"({len(tui.messages)})" + " " * 4 + " 正文")
+    lines.append(cc(" 邮件", "accent") + cc(f"({len(tui.messages)})", "dim")
+                 + " " * 4 + cc("正文", "accent"))
 
     if not tui.messages:
-        lines.append("（没有邮件）")
+        lines.append(cc("（没有邮件）", "dim"))
     for i, m in enumerate(tui.messages):
         if i >= (list_h - 1) // 2:
             break
-        mark = "○" if m.get("read") is None else ("·" if m.get("read") else "●")
+        mark, color = mc.read_mark(m.get("read"))
         date = (m.get("date") or "")[:16]
         sender = (m.get("sender") or "")[:20]
         subj = m.get("subject") or "(无主题)"
         prefix = "▶" if i == tui.selected else " "
-        lines.append(f"{prefix} {mark} {clip(subj, list_w - 4)}")
-        lines.append(f"    {sender}  {date}")
-    lines.append("─" * (width - 1))
-    lines.append(" ↑↓/jk 选择  Enter 正文  / 搜索  a 切账号  m 标记已读  r 刷新  q 退出")
+        subject = cc(subj, "bold") if m.get("read") is False else subj
+        lines.append(f"{cc(prefix, 'accent')} {cc(mark, color)} {subject}")
+
+        lines.append(cc(f"    {sender}  {date}", "dim"))
+    lines.append(cc("─" * (width - 1), "dim"))
+    lines.append(cc(" ↑↓/jk 选择  Enter 正文  / 搜索  a 切账号  m 标记已读  r 刷新  q 退出", "dim"))
     return "\n".join(lines)
 
 

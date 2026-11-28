@@ -25,6 +25,78 @@ from pathlib import Path
 
 CHROME_SUPPORT = Path.home() / "Library/Application Support/Google/Chrome"
 
+# ---------- 终端输出层 ----------
+# CLI 和 TUI 共用同一套颜色语义：TUI 是终端界面，CLI 是终端输出，
+# 「好看」的标准应该一致，颜色定义只能有一份（两处各写一套必然走偏）。
+#
+# 用 ANSI 256/基本色而不是硬编码 RGB：终端主题千差万别，硬编码颜色在暗色/亮色
+# 主题下都难看。跟 TUI 的 curses 色号一一对应。
+COLOR = {
+    "dim": "\033[2m",     # 次要信息：日期、计数、提示
+    "sub": "\033[36m",    # 强调次要：通道名、发件人
+    "accent": "\033[35m", # 标题、账号名
+    "bold": "\033[1m",
+    "ok": "\033[32m",     # 成功、已读
+    "warn": "\033[33m",   # 未读、警示
+    "err": "\033[31m",
+    "reset": "\033[0m",
+}
+
+
+def color_enabled(stream=None) -> bool:
+    """要不要上色：管道输出、NO_COLOR、非 TTY 一律不上色（agent 读到的必须是干净文本）。"""
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("MAILCTL_FORCE_COLOR"):
+        return True
+    stream = stream or sys.stdout
+    return bool(getattr(stream, "isatty", lambda: False)())
+
+
+def c(text: str, name: str, enabled: bool | None = None) -> str:
+    """给文本套色。enabled=None 时按 stdout 自动判断。"""
+    if not text:
+        return text
+    if enabled is None:
+        enabled = color_enabled()
+    if not enabled or name not in COLOR:
+        return text
+    return f"{COLOR[name]}{text}{COLOR['reset']}"
+
+
+def rule(width: int = 72) -> str:
+    """一条分隔线。"""
+    return c("─" * width, "dim")
+
+
+def truncate(text: str, width: int) -> str:
+    """按显示宽度截断（CJK 占两列），超出用省略号收尾。"""
+    text = text or ""
+    if width <= 1:
+        return text[:width]
+    out, used = [], 0
+    for ch in text:
+        w = 2 if ord(ch) > 0x2E80 else 1
+        if used + w > width - 1:
+            return "".join(out) + "…"
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
+def pad(text: str, width: int) -> str:
+    """按显示宽度右侧补空格（对齐表格用）。"""
+    text = text or ""
+    used = sum(2 if ord(ch) > 0x2E80 else 1 for ch in text)
+    return text + " " * max(0, width - used)
+
+
+def read_mark(read: bool | None) -> tuple[str, str]:
+    """已读状态 → (符号, 颜色名)。read=None 是 web 通道，拿不到状态。"""
+    if read is None:
+        return "○", "dim"
+    return ("·", "dim") if read else ("●", "warn")
+
 # Apple Mail 里读一个 mailbox 前 N 封邮件的 JXA。
 # whose() 过滤走服务端索引（毫秒级）；但读每封的属性是逐封懒加载（约 2-3 秒一封），
 # 所以「先筛后读 + 限制条数」是唯一不慢的顺序。
@@ -525,8 +597,10 @@ def web_codes(account: dict, query: str, limit: int) -> dict:
 
 
 def print_accounts(accounts: list[dict]) -> None:
-    print(f"{'账号':<34} {'类型':<11} {'通道':<6} {'Gmail':<6} 说明")
-    print("-" * 92)
+    print(c(" mailctl · 邮箱管家", "accent") + c("", "dim"))
+    print(rule(92))
+    print(f" {c(pad('账号', 34), 'accent')}{c(pad('通道', 8), 'dim')}"
+          f"{c(pad('Gmail', 7), 'dim')}{c('说明', 'dim')}")
     for acc in accounts:
         note = ""
         if acc["kind"] == "apple-mail":
@@ -537,13 +611,16 @@ def print_accounts(accounts: list[dict]) -> None:
         else:
             note = (f"仅浏览器登录（Chrome profile {acc['chrome_profile']}），"
                     f"可列信 / 搜信 / 读正文 / 提验证码 / 标记已读")
-        print(
-            f"{acc['key']:<34} {acc['kind']:<11} {acc['channel']:<6} "
-            f"{'是' if acc['gmail'] else '否':<6} {note}"
-        )
-    gmail = [a for a in accounts if a["gmail"]]
-    print("-" * 92)
-    print(f"合计 {len(accounts)} 个账号，其中 Gmail {len(gmail)} 个")
+        gmail = "是" if acc["gmail"] else "否"
+        print(f" {pad(acc['key'], 34)}"
+              f"{c(pad(acc['channel'], 8), 'sub')}"
+              f"{c(pad(gmail, 7), 'ok' if acc['gmail'] else 'dim')}"
+              f"{c(note, 'dim')}")
+    gmail_count = len([a for a in accounts if a["gmail"]])
+    print(rule(92))
+    print(f" 合计 {c(str(len(accounts)), 'bold')} 个账号，其中 Gmail "
+          f"{c(str(gmail_count), 'bold')} 个")
+    print(c("", "dim"))
 
 
 def cmd_accounts(args: argparse.Namespace) -> int:
@@ -668,6 +745,22 @@ def fetch_body(acc: dict, row: dict) -> str:
     return row.get("body", "")
 
 
+def print_message_rows(rows: list[dict], header: str = "") -> None:
+    """邮件列表的统一样式（CLI 与 TUI 共用同一套行结构）。
+
+    两行布局：主题一行，发件人+时间一行 —— 主题长度差异大，压成一行会被截得没法看。
+    """
+    if header:
+        print(c(header, "sub"))
+        print(rule(88))
+    for m in rows:
+        mark, color = read_mark(m.get("read"))
+        subject = truncate(m.get("subject") or "(无主题)", 84)
+        print(f" {c(mark, color)} {c(subject, 'bold') if not m.get('read') else subject}")
+        meta = f"   {truncate(m.get('sender') or '', 34)}  {c(truncate(m.get('date') or '', 24), 'dim')}"
+        print(c(meta, "dim"))
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         out = []
@@ -678,7 +771,11 @@ def cmd_list(args: argparse.Namespace) -> int:
                 out.append({"error": f"{acc['key']}: {exc}", "account": acc["key"]})
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
-    return _each(args, lambda acc: _list_one(acc, args))
+
+    def one(acc: dict) -> None:
+        rows = fetch_messages(acc, args.folder, args.limit)
+        print_message_rows(rows, f"{acc['key']}（{acc['channel']} 通道）")
+    return _each(args, one)
 
 
 def web_search(account: dict, query: str, limit: int, scope: str = "subject") -> dict:
@@ -728,23 +825,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         return 0
 
     def one(acc: dict) -> None:
-        if acc["channel"] == "web":
-            payload = web_search(acc, args.query, args.limit, args.scope)
-            rows = payload.get("rows", [])
-            print(f"# 命中 {len(rows)} 封（显示前 {len(rows)} 封）· {payload.get('title','')}")
-            for i, row in enumerate(rows):
-                print(f"[{i}] {row.get('date','')} | {row.get('sender','')} | {row.get('subject','')}"
-                      f" | thread={row.get('threadId','')}")
-            return
-        result = run_jxa({
-            "op": "search", "account": acc["display"], "folder": args.folder,
-            "query": args.query, "scope": args.scope, "limit": args.limit,
-        })
-        if not result.get("ok"):
-            raise MailctlError(result.get("error", "未知错误"))
-        print(f"# 命中 {result.get('matched', 0)} 封（显示前 {len(result['items'])} 封）")
-        for item in result["items"]:
-            print(f"[{item['index']}] {item['date'][:24]} | {item['sender'][:30]} | {item['subject']}")
+        rows = fetch_messages(acc, args.folder, args.limit, args.query, args.scope)
+        print_message_rows(rows, f"{acc['key']}（{acc['channel']} 通道）")
     return _each(args, one)
 
 

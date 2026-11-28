@@ -95,6 +95,53 @@ class ChromeAccountParsingTests(unittest.TestCase):
         self.assertEqual(sorted(by_email["a@gmail.com"]), ["Default", "Profile 1"])
 
 
+class OutputStyleTests(unittest.TestCase):
+    """CLI 与 TUI 共用的输出层：颜色、截断、对齐。"""
+
+    def setUp(self):
+        self.mc = load_module()
+
+    def test_color_disabled_when_not_tty(self):
+        # agent 读到的输出必须是干净文本：管道/非 TTY 一律不上色
+        self.mc.os.environ.pop("MAILCTL_FORCE_COLOR", None)
+        self.mc.os.environ.pop("NO_COLOR", None)
+        self.assertFalse(self.mc.color_enabled())
+        self.assertEqual(self.mc.c("x", "accent"), "x")
+
+    def test_no_color_env_wins(self):
+        self.mc.os.environ["NO_COLOR"] = "1"
+        try:
+            self.assertFalse(self.mc.color_enabled())
+        finally:
+            self.mc.os.environ.pop("NO_COLOR", None)
+
+    def test_force_color_env_overrides(self):
+        self.mc.os.environ["MAILCTL_FORCE_COLOR"] = "1"
+        try:
+            self.assertTrue(self.mc.color_enabled())
+            self.assertIn("\033[", self.mc.c("x", "accent"))
+        finally:
+            self.mc.os.environ.pop("MAILCTL_FORCE_COLOR", None)
+
+    def test_empty_text_gets_no_escape_codes(self):
+        # 空串不该产出孤零零的转义码（终端里会留下看不见的碎片）
+        self.assertEqual(self.mc.c("", "dim", True), "")
+
+    def test_truncate_respects_cjk_width(self):
+        # 中文占两列，截断要按显示宽度算，不能按字符数
+        self.assertEqual(self.mc.truncate("中文", 5), "中文")
+        self.assertTrue(self.mc.truncate("中文测试", 5).endswith("…"))
+
+    def test_pad_aligns_cjk_columns(self):
+        self.assertEqual(len(self.mc.pad("中", 6)), 5)   # 中文占 2 列 + 4 空格
+        self.assertEqual(len(self.mc.pad("ab", 6)), 6)
+
+    def test_read_mark_distinguishes_states(self):
+        self.assertEqual(self.mc.read_mark(None)[0], "○")
+        self.assertEqual(self.mc.read_mark(True)[0], "·")
+        self.assertEqual(self.mc.read_mark(False)[0], "●")
+
+
 class WebChannelTests(unittest.TestCase):
     """web 通道的行提取脚本：纯字符串检查，不开浏览器。"""
 
