@@ -91,6 +91,101 @@ def pad(text: str, width: int) -> str:
     return text + " " * max(0, width - used)
 
 
+# 验证码关键词：命中这些词的那一行，数字才优先当验证码看。
+# 中英双语覆盖：验证码/校验码/动态码/激活码 + verification/security/confirmation/one-time code + OTP。
+CODE_KEYWORDS = (
+    "验证码", "校验码", "动态码", "激活码", "一次性", "口令",
+    "verification", "verify", "security code", "confirmation",
+    "one-time code", "one time code", "otp", "code",
+)
+# 英文关键词按词边界匹配，避免 encode/barcode/unicode 这类词里含 "code" 被误判。
+_CODE_KEYWORDS_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in CODE_KEYWORDS if k.isascii()) + r")\b", re.I)
+
+
+def _has_keyword(line: str) -> bool:
+    low = line.lower()
+    if any(k in low for k in CODE_KEYWORDS if not k.isascii()):
+        return True
+    return bool(_CODE_KEYWORDS_RE.search(line))
+
+
+def _not_year(v: str) -> bool:
+    return not re.fullmatch(r"(19|20)\d{2}", v)
+
+
+def _duration_numbers(line: str) -> set[str]:
+    """这行里明显是时长的数字（1600 秒 / 10 分钟），不当验证码。"""
+    out: set[str] = set()
+    for m in re.finditer(r"(\d{1,6})\s*(?:秒|分钟|分|小时|个小时|天|days?|hours?|minutes?|secs?|seconds?)", line, re.I):
+        out.add(m.group(1))
+    for m in re.finditer(r"(?:秒|分钟|分|小时|个小时|天|days?|hours?|minutes?)\s*(\d{1,6})", line, re.I):
+        out.add(m.group(1))
+    return out
+
+
+def extract_codes(body: str, limit: int = 5) -> list[str]:
+    """从邮件正文里提取验证码。
+
+    口径（关键词优先，与 lite-browser/packages/mailcase 对齐）：
+    ① 先扫含关键词的行 —— 该行里的 4–8 位数字就是验证码；
+    ② 该行没数字时，看它**紧接着的下一两行**有没有独立成行的 4–8 位数字
+       （实测真邮件普遍是「您的验证码为：」下一行才是数字）；
+    ③ 一处都没命中才退回全文的独立成行数字，再退回全文任意 4–8 位数字；
+    ④ 都没有 → 空列表 ——「没提到验证码」不等于「验证码是 0」。
+
+    关键词优先的原因：正文里 4–8 位数字一大把（订单号、金额、时长、追踪号），
+    只按长度猜会把无关数字报成验证码。
+    """
+    if not body:
+        return []
+    lines = [ln for ln in str(body).splitlines()]
+    hits: list[str] = []
+
+    def _add(v: str) -> None:
+        if v and v not in hits:
+            hits.append(v)
+
+    # ① / ② 关键词行（及其后紧跟的独立数字行）
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        low = line.lower()
+        if not _has_keyword(line):
+            continue
+        dur = _duration_numbers(line)
+        nums = [v for v in re.findall(r"\b\d{4,8}\b", line)
+                if _not_year(v) and v not in dur]
+        if nums:
+            _add(max(nums, key=len))
+            continue
+        # 本行没数字 → 看后一两行有没有独立成行的数字
+        for j in range(i + 1, min(i + 3, len(lines))):
+            nxt = lines[j].strip()
+            if not nxt:
+                continue
+            solo = re.fullmatch(r"\d{4,8}", nxt)
+            if solo and _not_year(solo.group(0)):
+                _add(solo.group(0))
+                break
+            if _has_keyword(nxt):
+                break
+
+    # ③ 退回全文独立成行的数字
+    if not hits:
+        for line in lines:
+            solo = re.fullmatch(r"\d{4,8}", line.strip())
+            if solo and _not_year(solo.group(0)):
+                _add(solo.group(0))
+
+    # ④ 再退回全文任意 4–8 位数字
+    if not hits:
+        for v in re.findall(r"\b\d{4,8}\b", str(body)):
+            if _not_year(v):
+                _add(v)
+    return hits[:limit]
+
+
 def read_mark(read: bool | None) -> tuple[str, str]:
     """已读状态 → (符号, 颜色名)。read=None 是 web 通道，拿不到状态。"""
     if read is None:
@@ -137,8 +232,8 @@ function run(argv) {
       out.matched = pool.length;
     }
 
-    // 验证码提取：只挑正文里像验证码的片段，不做语义猜测。
-    // 找不到就返回空数组 —— 「没提到验证码」不等于「验证码是 0」。
+    // 验证码提取：只回传正文，**提取逻辑放在 Python 侧**（extract_codes），
+    // 这样 Apple Mail 通道和 web 通道共用同一份口径，不会各写一套走偏。
     if (req.op === 'codes') {
       const items = [];
       const n = Math.min(pool.length, Math.max(0, Math.min(req.limit || 3, 20)));
@@ -148,12 +243,7 @@ function run(argv) {
         try { item.subject = m.subject(); } catch (e) { item.subject = ''; }
         try { item.date = m.dateReceived().toString(); } catch (e) { item.date = ''; }
         try { item.sender = m.sender(); } catch (e) { item.sender = ''; }
-        try {
-          const body = m.content().toString();
-          const hits = body.match(/\b\d{4,8}\b/g) || [];
-          // 去掉明显的年份 / 长数字（订单号、追踪号），只留 4-8 位且不是纯年份的
-          item.codes = hits.filter(v => !/^(19|20)\d{2}$/.test(v)).slice(0, 5);
-        } catch (e) { item.codes = []; }
+        try { item.body = m.content().toString(); } catch (e) { item.body = ''; }
         items.push(item);
       }
       out.total = total;
@@ -586,8 +676,7 @@ def web_codes(account: dict, query: str, limit: int) -> dict:
             continue
         mail = web_read(account, thread_id)
         body = mail.get("body", "")
-        hits = re.findall(r"\b\d{4,8}\b", body or "")
-        codes = [v for v in hits if not re.fullmatch(r"(19|20)\d{2}", v)][:5]
+        codes = extract_codes(body)
         items.append({
             "date": row.get("date", ""),
             "subject": mail.get("subject") or row.get("subject", ""),
@@ -854,10 +943,11 @@ def cmd_codes(args: argparse.Namespace) -> int:
             raise MailctlError(result.get("error", "未知错误"))
         found = False
         for item in result.get("items", []):
-            if not item.get("codes"):
+            codes = extract_codes(item.get("body", ""))
+            if not codes:
                 continue
             found = True
-            print(f"{item['date'][:24]} | {item['subject'][:50]} | 验证码: {' '.join(item['codes'])}")
+            print(f"{item['date'][:24]} | {item['subject'][:50]} | 验证码: {' '.join(codes)}")
         if not found:
             # 没找到就说没找到，不把「没提到验证码」压成 0
             print(f"在 {acc['key']} 的 {args.folder} 里没有找到含验证码的邮件"

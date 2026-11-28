@@ -99,7 +99,7 @@ Agent 读到的必须是干净文本。强制上色用 `MAILCTL_FORCE_COLOR=1`�
 mailctl accounts                    # 我有哪些邮箱、每个能做什么
 mailctl list --limit 3              # 所有账号最近收了什么
 mailctl search --query GitLab       # 所有账号里搜
-mailctl codes --query 验证码        # 所有账号里找验证码
+mailctl codes --query 验证码        # 所有账号里找验证码（关键词优先定位，不按数字长度瞎猜）
 mailctl read --account <邮箱> --id 0  # 读某封正文
 mailctl stats                       # 各账号收件箱统计
 mailctl mark --account <邮箱> --id 0 --read   # 标记已读/未读

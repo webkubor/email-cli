@@ -373,8 +373,115 @@ class CodesOpTests(unittest.TestCase):
 
     def test_jxa_has_codes_branch(self):
         self.assertIn("req.op === 'codes'", self.mc.JXA)
-        # 剔掉纯年份，别把 2024 当验证码
-        self.assertIn("/^(19|20)\\d{2}$/", self.mc.JXA)
+        # JXA 只回传正文，提取逻辑统一放在 Python 侧 extract_codes，
+        # 这样 Apple Mail 与 web 两条通道口径不会各写一套。
+        self.assertIn("item.body", self.mc.JXA)
+
+    def test_extract_codes_on_real_email_bodies(self):
+        """真邮件回归：三封信都必须只报出正确的那个验证码。"""
+        cloudflare = (
+            "已检测到针对 x 账户的新登录尝试。请在质询页面输入此验证码以继续：\n\n"
+            "5681817\n\n"
+            "登录尝试详情\n时间：2026-11-25 07:20:32 UTC\n"
+            "浏览器：Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36\n"
+            "针对与 x 关联的账户的登录尝试需要验证。此验证码为自动生成。\n"
+            "Copyright © 2026 Cloudflare, Inc.\n"
+            "1600 Amphitheatre Parkway, Mountain View, CA 94043"
+        )
+        modelgo = (
+            "请在注册页面输入以下验证码完成验证：\n"
+            "083436\n"
+            "验证码 5 分钟内有效。"
+        )
+        google = (
+            "Google 验证码\n\n\n\n"
+            "您的 Google 验证码为：\n"
+            "433527\n"
+            "如果您并未请求此验证码，则可能是他人正在尝试访问以下 Google 账号：x。\n"
+            "© Google Inc., 1600 Amphitheatre Parkway, Mountain View, CA 94043"
+        )
+        self.assertEqual(self.mc.extract_codes(cloudflare), ["5681817"])
+        self.assertEqual(self.mc.extract_codes(modelgo), ["083436"])
+        self.assertEqual(self.mc.extract_codes(google), ["433527"])
+
+    def test_extract_codes_prefers_keyword_line(self):
+        # 关键词行里的数字优先；同行的年份/时长不是验证码
+        body = "您的验证码是 483920，请勿泄露。\n订单号 20261，金额 150000"
+        self.assertEqual(self.mc.extract_codes(body), ["483920"])
+
+    def test_extract_codes_takes_longest_number_on_keyword_line(self):
+        # 每个命中关键词的行各出一个候选，取该行最长的数字
+        body = "security code: 8 位数字 3849201\n验证码 123456"
+        self.assertEqual(self.mc.extract_codes(body), ["3849201", "123456"])
+
+    def test_extract_codes_reads_code_on_next_line(self):
+        # 实测真邮件的形态：关键词行下一行才是独立成行的验证码
+        body = "请在注册页面输入以下验证码完成验证：\n083436\n验证码 5 分钟内有效。"
+        self.assertEqual(self.mc.extract_codes(body), ["083436"])
+
+    def test_extract_codes_ignores_duration_numbers(self):
+        body = "Google 验证码为：\n433527\n验证码 1600 秒内有效"
+        self.assertEqual(self.mc.extract_codes(body), ["433527"])
+
+    def test_extract_codes_does_not_match_code_inside_words(self):
+        # "unicode" 里含 code，不该被当成验证码关键词行
+        self.assertFalse(self.mc._has_keyword("unicode 编码说明"))
+        self.assertTrue(self.mc._has_keyword("your security code is below"))
+        self.assertTrue(self.mc._has_keyword("您的验证码为"))
+
+    def test_extract_codes_on_real_cloudflare_body(self):
+        # 实测真邮件：关键词行本身没数字，验证码在隔一行的独立行上；
+        # 底部版权地址里的门牌号（1600/94043）不是验证码
+        body = (
+            "登录尝试需要验证\n \n"
+            "已检测到针对 x 账户的新登录尝试。请在质询页面输入此验证码以继续：\n \n"
+            "5681817\n \n"
+            "登录尝试详情\n"
+            "时间：2026-11-25 07:20:32 UTC\n"
+            "版权 © 2026 Cloudflare, Inc.\n"
+            "1600 Amphitheatre Parkway, Mountain View, CA 94043"
+        )
+        self.assertEqual(self.mc.extract_codes(body), ["5681817"])
+
+    def test_extract_codes_on_real_google_body(self):
+        body = (
+            "Google 验证码\n\n\n\n"
+            "尊敬的 Google 用户：\n"
+            "我们收到了一项请求……您的 Google 验证码为：\n"
+            "433527\n"
+            "如果您并未请求此验证码，则可能是他人正在尝试访问……\n"
+            "© Google Inc., 1600 Amphitheatre Parkway, Mountain View, CA 94043"
+        )
+        self.assertEqual(self.mc.extract_codes(body), ["433527"])
+
+    def test_extract_codes_on_real_modelgo_body(self):
+        body = (
+            "ModelGo\n验证你的邮箱\n"
+            "请在注册页面输入以下验证码完成验证：\n"
+            "083436\n"
+            "验证码 5 分钟内有效。\n"
+            "© 2026 ModelGo. 保留所有权利。"
+        )
+        self.assertEqual(self.mc.extract_codes(body), ["083436"])
+
+    def test_extract_codes_falls_back_to_full_body(self):
+        body = "参考编号 761234 已发出"
+        self.assertEqual(self.mc.extract_codes(body), ["761234"])
+
+    def test_extract_codes_returns_empty_when_nothing_found(self):
+        self.assertEqual(self.mc.extract_codes("你好，这封信没有验证码。"), [])
+        self.assertEqual(self.mc.extract_codes(""), [])
+
+    def test_extract_codes_dedupes_and_limits(self):
+        body = "\n".join(f"验证码 {100000+i}" for i in range(9))
+        codes = self.mc.extract_codes(body, limit=5)
+        self.assertEqual(len(codes), 5)
+        self.assertEqual(len(set(codes)), 5)
+
+    def test_both_channels_share_extract_codes(self):
+        import inspect
+        self.assertIn("extract_codes", inspect.getsource(self.mc.web_codes))
+        self.assertIn("extract_codes", inspect.getsource(self.mc.cmd_codes))
 
     def test_codes_subcommand_exists_and_account_optional(self):
         parser = self.mc.build_parser()
