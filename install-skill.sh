@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# 把 mailctl 的 SKILL.md 挂进本机各 Agent 的 skills 目录。
+# 把 mailctl 的 skill 目录挂进本机各 Agent 的 skills 目录。
 #
 # 为什么单独一个安装器：mailctl 本体已经由 dotfiles 的 install.sh 装到
 # ~/.local/bin/mailctl（软链到仓库），这里只负责让 Agent 能「看见」这个能力。
+#
+# 挂的是**目录**（skill/）而不是 SKILL.md 单文件：各 Agent 的 skill 发现逻辑
+# 都按「skills/<name>/SKILL.md」找目录，链单个文件的话 Agent 根本扫不到
+# （2026-11-28 实测：链成文件后 cs skill list / 各 Agent 都看不见这个能力）。
 #
 # 用法：
 #   ./install-skill.sh --list     看会装到哪些目录
@@ -11,7 +15,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SOURCE="$HERE/SKILL.md"
+SOURCE="$HERE/skill"
 
 # 各 Agent 的 skills 目录（相对 $HOME）。缺失的目录会被跳过而不是创建 ——
 # 没装过的 Agent 不该凭空多出一个空目录。
@@ -34,8 +38,8 @@ case "${1:-}" in
   *) echo "用法: $0 [--list|--uninstall]" >&2; exit 1 ;;
 esac
 
-if [ ! -f "$SOURCE" ]; then
-  echo "找不到 $SOURCE" >&2
+if [ ! -f "$SOURCE/SKILL.md" ]; then
+  echo "找不到 $SOURCE/SKILL.md" >&2
   exit 1
 fi
 

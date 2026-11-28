@@ -52,7 +52,7 @@ function run(argv) {
     }
 
     let pool = all;
-    if (req.op === 'search') {
+    if (req.op === 'search' || req.op === 'codes') {
       const key = req.scope === 'sender' ? 'sender' : (req.scope === 'body' ? 'content' : 'subject');
       const filter = {};
       filter[key] = {_contains: req.query};
@@ -62,6 +62,31 @@ function run(argv) {
         out.ok = false; out.error = 'search-failed: ' + String(e); return JSON.stringify(out);
       }
       out.matched = pool.length;
+    }
+
+    // 验证码提取：只挑正文里像验证码的片段，不做语义猜测。
+    // 找不到就返回空数组 —— 「没提到验证码」不等于「验证码是 0」。
+    if (req.op === 'codes') {
+      const items = [];
+      const n = Math.min(pool.length, Math.max(0, Math.min(req.limit || 3, 20)));
+      for (let i = 0; i < n; i++) {
+        const m = pool[i];
+        const item = {index: i, codes: []};
+        try { item.subject = m.subject(); } catch (e) { item.subject = ''; }
+        try { item.date = m.dateReceived().toString(); } catch (e) { item.date = ''; }
+        try { item.sender = m.sender(); } catch (e) { item.sender = ''; }
+        try {
+          const body = m.content().toString();
+          const hits = body.match(/\b\d{4,8}\b/g) || [];
+          // 去掉明显的年份 / 长数字（订单号、追踪号），只留 4-8 位且不是纯年份的
+          item.codes = hits.filter(v => !/^(19|20)\d{2}$/.test(v)).slice(0, 5);
+        } catch (e) { item.codes = []; }
+        items.push(item);
+      }
+      out.total = total;
+      out.matched = pool.length;
+      out.items = items;
+      return JSON.stringify(out);
     }
 
     const limit = Math.max(0, Math.min(req.limit || 10, 50));
@@ -251,6 +276,20 @@ def resolve_account(accounts: list[dict], wanted: str) -> dict:
     raise MailctlError(f"找不到账号 {wanted}。已知账号: {known}")
 
 
+def resolve_targets(accounts: list[dict], wanted: str) -> list[dict]:
+    """定位一个或多个账号。
+
+    给了 --account 就精确匹配（沿用 resolve_account 的报错口径）；
+    没给就返回所有「能读」的账号 —— 少打一个参数是这类工具最值钱的易用性。
+    """
+    if wanted:
+        return [resolve_account(accounts, wanted)]
+    readable = [a for a in accounts if a.get("channel") in ("mail", "web")]
+    if not readable:
+        raise MailctlError("本机没有可读的邮箱账号")
+    return readable
+
+
 def _run_ego(script: str) -> dict:
     """跑一段 ego-browser 脚本并解析回 JSON。
 
@@ -402,27 +441,57 @@ def cmd_accounts(args: argparse.Namespace) -> int:
     return 0
 
 
+def _targets(accounts: list[dict], wanted: str | None) -> list[dict]:
+    """定位目标账号；没给 --account 就返回全部可读账号。"""
+    return resolve_targets(accounts, wanted)
+
+
+def _header(acc: dict, multi: bool) -> None:
+    if multi:
+        print(f"## {acc['key']}（{acc['channel']} 通道）")
+
+
+def _each(args: argparse.Namespace, fn) -> int:
+    """遍历目标账号执行 fn；单个账号失败不打断其他账号，最后汇总失败项。"""
+    accounts = collect_accounts()
+    targets = _targets(accounts, getattr(args, "account", None))
+    multi = len(targets) > 1
+    failures = []
+    for acc in targets:
+        if multi:
+            print(f"## {acc['key']}（{acc['channel']} 通道）")
+        try:
+            fn(acc)
+        except MailctlError as exc:
+            failures.append((acc["key"], str(exc)))
+    if failures:
+        print("---", file=sys.stderr)
+        for key, msg in failures:
+            print(f"失败: {key} — {msg}", file=sys.stderr)
+    return 1 if failures and len(failures) == len(targets) else 0
+
+
 def cmd_folders(args: argparse.Namespace) -> int:
-    acc = resolve_account(collect_accounts(), args.account)
-    if acc["kind"] != "apple-mail":
-        raise MailctlError(f"{acc['key']} 未在 Apple Mail 配置，web 通道只支持列信，不支持文件夹")
-    result = run_jxa({"op": "folders", "account": acc["display"], "folder": args.folder})
-    if not result.get("ok"):
-        raise MailctlError(result.get("error", "未知错误"))
-    for box in result["folders"]:
-        print(f"{box['name']:<20} {box['count']}")
-    return 0
+    def one(acc: dict) -> None:
+        if acc["kind"] != "apple-mail":
+            print("跳过：web 通道只支持列信/搜信/读正文，不支持文件夹")
+            return
+        result = run_jxa({"op": "folders", "account": acc["display"], "folder": args.folder})
+        if not result.get("ok"):
+            raise MailctlError(result.get("error", "未知错误"))
+        for box in result["folders"]:
+            print(f"{box['name']:<20} {box['count']}")
+    return _each(args, one)
 
 
-def cmd_list(args: argparse.Namespace) -> int:
-    acc = resolve_account(collect_accounts(), args.account)
+def _list_one(acc: dict, args: argparse.Namespace) -> None:
     if acc["channel"] == "web":
         payload = web_list(acc, args.limit)
         print(f"# {payload.get('title', '')}")
         for i, row in enumerate(payload.get("rows", [])):
             print(f"[{i}] {row.get('date','')} | {row.get('sender','')} | {row.get('subject','')}"
                   f" | thread={row.get('threadId','')}")
-        return 0
+        return
     result = run_jxa({
         "op": "list", "account": acc["display"], "folder": args.folder, "limit": args.limit,
     })
@@ -430,7 +499,10 @@ def cmd_list(args: argparse.Namespace) -> int:
         raise MailctlError(result.get("error", "未知错误"))
     for item in result["items"]:
         print(f"[{item['index']}] {item['date'][:24]} | {item['sender'][:30]} | {item['subject']}")
-    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    return _each(args, lambda acc: _list_one(acc, args))
 
 
 def web_search(account: dict, query: str, limit: int) -> dict:
@@ -455,25 +527,49 @@ console.log(JSON.stringify({ok: true, title: await page.evaluate(() => document.
 
 
 def cmd_search(args: argparse.Namespace) -> int:
-    acc = resolve_account(collect_accounts(), args.account)
-    if acc["channel"] == "web":
-        payload = web_search(acc, args.query, args.limit)
-        rows = payload.get("rows", [])
-        print(f"# 命中 {len(rows)} 封（显示前 {len(rows)} 封）· {payload.get('title','')}")
-        for i, row in enumerate(rows):
-            print(f"[{i}] {row.get('date','')} | {row.get('sender','')} | {row.get('subject','')}"
-                  f" | thread={row.get('threadId','')}")
-        return 0
-    result = run_jxa({
-        "op": "search", "account": acc["display"], "folder": args.folder,
-        "query": args.query, "scope": args.scope, "limit": args.limit,
-    })
-    if not result.get("ok"):
-        raise MailctlError(result.get("error", "未知错误"))
-    print(f"# 命中 {result.get('matched', 0)} 封（显示前 {len(result['items'])} 封）")
-    for item in result["items"]:
-        print(f"[{item['index']}] {item['date'][:24]} | {item['sender'][:30]} | {item['subject']}")
-    return 0
+    def one(acc: dict) -> None:
+        if acc["channel"] == "web":
+            payload = web_search(acc, args.query, args.limit)
+            rows = payload.get("rows", [])
+            print(f"# 命中 {len(rows)} 封（显示前 {len(rows)} 封）· {payload.get('title','')}")
+            for i, row in enumerate(rows):
+                print(f"[{i}] {row.get('date','')} | {row.get('sender','')} | {row.get('subject','')}"
+                      f" | thread={row.get('threadId','')}")
+            return
+        result = run_jxa({
+            "op": "search", "account": acc["display"], "folder": args.folder,
+            "query": args.query, "scope": args.scope, "limit": args.limit,
+        })
+        if not result.get("ok"):
+            raise MailctlError(result.get("error", "未知错误"))
+        print(f"# 命中 {result.get('matched', 0)} 封（显示前 {len(result['items'])} 封）")
+        for item in result["items"]:
+            print(f"[{item['index']}] {item['date'][:24]} | {item['sender'][:30]} | {item['subject']}")
+    return _each(args, one)
+
+
+def cmd_codes(args: argparse.Namespace) -> int:
+    """在账号里找验证码邮件并提取验证码数字。"""
+    def one(acc: dict) -> None:
+        if acc["channel"] == "web":
+            raise MailctlError("web 通道暂不支持提取验证码；该账号请在 Apple Mail 配置后重试")
+        result = run_jxa({
+            "op": "codes", "account": acc["display"], "folder": args.folder,
+            "query": args.query, "limit": args.limit,
+        })
+        if not result.get("ok"):
+            raise MailctlError(result.get("error", "未知错误"))
+        found = False
+        for item in result.get("items", []):
+            if not item.get("codes"):
+                continue
+            found = True
+            print(f"{item['date'][:24]} | {item['subject'][:50]} | 验证码: {' '.join(item['codes'])}")
+        if not found:
+            # 没找到就说没找到，不把「没提到验证码」压成 0
+            print(f"在 {acc['key']} 的 {args.folder} 里没有找到含验证码的邮件"
+                  f"（按主题含「{args.query}」筛，命中 {result.get('matched', 0)} 封）")
+    return _each(args, one)
 
 
 def cmd_read(args: argparse.Namespace) -> int:
@@ -514,21 +610,22 @@ def cmd_read(args: argparse.Namespace) -> int:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
-    acc = resolve_account(collect_accounts(), args.account)
-    if acc["kind"] != "apple-mail":
-        raise MailctlError("web 通道不支持统计")
-    result = run_jxa({"op": "list", "account": acc["display"], "folder": args.folder, "limit": 2})
-    if not result.get("ok"):
-        raise MailctlError(result.get("error", "未知错误"))
-    items = result["items"]
-    print(f"账号: {acc['key']}")
-    print(f"文件夹 {args.folder} 邮件总数: {result.get('total', 0)}")
-    if items:
-        print(f"最新一封: {items[0]['date'][:24]} | {items[0]['subject'][:60]}")
-    for box in acc["folders"]:
-        if box["name"] in ("INBOX", "所有邮件", "垃圾邮件", "草稿", "已发邮件"):
-            print(f"  {box['name']}: {box['count']}")
-    return 0
+    def one(acc: dict) -> None:
+        if acc["kind"] != "apple-mail":
+            raise MailctlError("web 通道不支持统计")
+        result = run_jxa({"op": "list", "account": acc["display"],
+                          "folder": args.folder, "limit": 2})
+        if not result.get("ok"):
+            raise MailctlError(result.get("error", "未知错误"))
+        items = result["items"]
+        print(f"账号: {acc['key']}")
+        print(f"文件夹 {args.folder} 邮件总数: {result.get('total', 0)}")
+        if items:
+            print(f"最新一封: {items[0]['date'][:24]} | {items[0]['subject'][:60]}")
+        for box in acc["folders"]:
+            if box["name"] in ("INBOX", "所有邮件", "垃圾邮件", "草稿", "已发邮件"):
+                print(f"  {box['name']}: {box['count']}")
+    return _each(args, one)
 
 
 def cmd_mark(args: argparse.Namespace) -> int:
@@ -598,7 +695,11 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="mailctl", description="多邮箱账号管理 CLI")
+    parser = argparse.ArgumentParser(
+        prog="mailctl",
+        description="多邮箱账号管理 CLI（--account 可省略，省略即所有账号）",
+        epilog="例：mailctl search --query GitLab（搜所有账号）｜mailctl codes --query 验证码",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("accounts", help="清点所有邮箱账号")
@@ -606,23 +707,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_accounts)
 
     p = sub.add_parser("folders", help="列出某账号的文件夹")
-    p.add_argument("--account", required=True)
+    p.add_argument("--account", help="省略则取第一个可读账号")
     p.add_argument("--folder", default="INBOX")
     p.set_defaults(func=cmd_folders)
 
     p = sub.add_parser("list", help="列最近邮件")
-    p.add_argument("--account", required=True)
+    p.add_argument("--account", help="省略则所有账号各列几条")
     p.add_argument("--folder", default="INBOX")
     p.add_argument("--limit", type=int, default=10)
     p.set_defaults(func=cmd_list)
 
     p = sub.add_parser("search", help="搜索邮件")
-    p.add_argument("--account", required=True)
+    p.add_argument("--account", help="省略则搜所有账号")
     p.add_argument("--query", required=True)
     p.add_argument("--scope", choices=["subject", "sender", "body"], default="subject")
     p.add_argument("--folder", default="INBOX")
     p.add_argument("--limit", type=int, default=20)
     p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("codes", help="找验证码邮件并提取验证码")
+    p.add_argument("--account", help="省略则所有账号")
+    p.add_argument("--query", default="验证码", help="主题关键词（默认「验证码」）")
+    p.add_argument("--folder", default="INBOX")
+    p.add_argument("--limit", type=int, default=3)
+    p.set_defaults(func=cmd_codes)
 
     p = sub.add_parser("read", help="读某封邮件正文")
     p.add_argument("--account", required=True)
@@ -632,7 +740,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_read)
 
     p = sub.add_parser("stats", help="账号邮件统计")
-    p.add_argument("--account", required=True)
+    p.add_argument("--account", help="省略则所有账号")
     p.add_argument("--folder", default="INBOX")
     p.set_defaults(func=cmd_stats)
 
