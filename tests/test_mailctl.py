@@ -140,6 +140,32 @@ class WebChannelTests(unittest.TestCase):
         self.assertIn("WEB_ROWS_BODY", list_src)
         self.assertIn("WEB_ROWS_BODY", search_src)
 
+    def test_web_mark_checks_checkbox_before_clicking(self):
+        # ego-browser 的 Page 跨进程保持勾选态，再点一次等于取消 —— 必须校验 aria-checked
+        import inspect
+        src = inspect.getsource(self.mc.web_mark)
+        self.assertIn("aria-checked", src)
+        self.assertIn("isChecked", src)
+
+    def test_web_mark_uses_real_page_click(self):
+        # page.evaluate 里的 element.click() 不触发 Gmail 处理器，必须用 page.click
+        import inspect
+        src = inspect.getsource(self.mc.web_mark)
+        self.assertIn("page.click(sel)", src)
+
+    def test_web_mark_uses_unread_count_as_verdict(self):
+        # 判据用侧栏未读数，不是行 class（Gmail 的 zE/yO 不可靠）
+        import inspect
+        src = inspect.getsource(self.mc.web_mark)
+        self.assertIn("未读邮件", src)
+        self.assertIn("unreadBefore", src)
+        self.assertIn("unreadAfter", src)
+
+    def test_web_mark_reports_already_when_state_matches(self):
+        import inspect
+        src = inspect.getsource(self.mc.web_mark)
+        self.assertIn("already", src)
+
 
 class ParserTests(unittest.TestCase):
     def setUp(self):
