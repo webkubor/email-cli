@@ -419,6 +419,22 @@ class CodesOpTests(unittest.TestCase):
         body = "请在注册页面输入以下验证码完成验证：\n083436\n验证码 5 分钟内有效。"
         self.assertEqual(self.mc.extract_codes(body), ["083436"])
 
+    def test_extract_codes_ignores_address_numbers_after_keyword_line(self):
+        # 实测真邮件：关键词行后一行才是验证码，再往后是公司地址门牌号（1600 / 94043）
+        body = ("您的 Google 验证码为：\n433527\n"
+                "© Google Inc., 1600 Amphitheatre Parkway, Mountain View, CA 94043")
+        self.assertEqual(self.mc.extract_codes(body), ["433527"])
+
+    def test_extract_codes_cloudflare_login_body(self):
+        # 实测真邮件：关键词行本身无数字，验证码在紧邻下一行
+        body = ("登录尝试需要验证 \n"
+                "已检测到针对 x 账户的新登录尝试。请在质询页面输入此验证码以继续： \n"
+                "5681817 \n"
+                "登录尝试详情 \n"
+                "时间：2026-11-25 07:20:32 UTC\n"
+                "IP 地址：69.33.182.75")
+        self.assertEqual(self.mc.extract_codes(body), ["5681817"])
+
     def test_extract_codes_ignores_duration_numbers(self):
         body = "Google 验证码为：\n433527\n验证码 1600 秒内有效"
         self.assertEqual(self.mc.extract_codes(body), ["433527"])
