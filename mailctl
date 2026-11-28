@@ -382,7 +382,8 @@ def print_accounts(accounts: list[dict]) -> None:
             if acc.get("chrome_profile"):
                 note += f"；Chrome profile {acc['chrome_profile']} 亦已登录"
         else:
-            note = f"仅浏览器登录（Chrome profile {acc['chrome_profile']}），可列信、不可读正文"
+            note = (f"仅浏览器登录（Chrome profile {acc['chrome_profile']}），"
+                    f"可列信 / 搜信 / 读正文，不可标记已读")
         print(
             f"{acc['key']:<34} {acc['kind']:<11} {acc['channel']:<6} "
             f"{'是' if acc['gmail'] else '否':<6} {note}"
