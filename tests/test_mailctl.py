@@ -33,6 +33,25 @@ def load_tui():
     return module
 
 
+class AccountDiscoveryTests(unittest.TestCase):
+    def test_account_inventory_keeps_chrome_on_apple_mail_timeout(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from subprocess import TimeoutExpired
+        from unittest.mock import patch
+
+        mc = load_module()
+        chrome = [{"email": "agent@example.com", "profile": "Default"}]
+        warnings = StringIO()
+        with patch.object(mc, "apple_accounts", side_effect=TimeoutExpired("osascript", 8)), \
+                patch.object(mc, "chrome_accounts", return_value=chrome), redirect_stderr(warnings):
+            accounts = mc.collect_accounts(allow_partial=True)
+            with self.assertRaises(TimeoutExpired):
+                mc.collect_accounts()
+        self.assertEqual([(a["email"], a["channel"]) for a in accounts], [("agent@example.com", "web")])
+        self.assertIn("Apple Mail", warnings.getvalue())
+
+
 class AccountResolutionTests(unittest.TestCase):
     def setUp(self):
         self.mc = load_module()

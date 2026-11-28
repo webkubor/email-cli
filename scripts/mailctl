@@ -381,10 +381,17 @@ def is_gmail(email: str) -> bool:
     return email.lower().endswith("@gmail.com") or email.lower().endswith("@googlemail.com")
 
 
-def collect_accounts() -> list[dict]:
+def collect_accounts(*, allow_partial: bool = False) -> list[dict]:
     """合并 Apple Mail 与 Chrome 两侧的账号，标出读信通道。"""
     accounts: list[dict] = []
-    for acc in apple_accounts():
+    try:
+        apple = apple_accounts()
+    except (MailctlError, subprocess.TimeoutExpired) as exc:
+        if not allow_partial:
+            raise
+        print(f"警告：Apple Mail 账户枚举不可用，继续列出 Chrome 账号：{exc}", file=sys.stderr)
+        apple = []
+    for acc in apple:
         email = acc.get("user") or acc.get("name") or ""
         accounts.append({
             "key": email or acc["name"],
@@ -713,7 +720,7 @@ def print_accounts(accounts: list[dict]) -> None:
 
 
 def cmd_accounts(args: argparse.Namespace) -> int:
-    accounts = collect_accounts()
+    accounts = collect_accounts(allow_partial=True)
     if args.json:
         print(json.dumps(accounts, ensure_ascii=False, indent=2))
         return 0
