@@ -106,6 +106,8 @@ web 通道的搜索有两个实测出来的坑（已修，别绕过）：
   （实测搜一个根本不存在的词，仍返回 50 行收件箱邮件）。必须 goto 之后 **reload 一次**。
 - 搜索默认走 Gmail 的 `subject:` 算子（`--scope sender` → `from:`，`--scope body` → 全文），
   因为「搜正文」会把订单号、任务号一堆无关邮件也捞进来。`codes` 还会再按主题过滤一次。
+- **ego-browser 的 `goto()` / `reload()` 默认只等 15 秒**，Gmail 首屏经常超时报
+  `page.goto timed out`。mailctl 已显式放宽到 60 秒；别把它改回默认。
 
 Gmail 列表页与搜索结果页的 DOM 不一样，提取脚本带多级回退：
 主题取 `div.y6` 容器（`span.bqe` 在部分搜索行上缺失），线程号取 `[data-legacy-thread-id]`。

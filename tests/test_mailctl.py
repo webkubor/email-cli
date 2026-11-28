@@ -116,8 +116,15 @@ class WebChannelTests(unittest.TestCase):
         # Gmail 是 SPA：只 goto 搜索 URL 不会重渲染，留着上一次的收件箱行
         import inspect
         src = inspect.getsource(self.mc.web_search)
-        self.assertIn("page.reload()", src)
-        self.assertLess(src.index("page.reload()"), src.index("ROWS_BODY"))
+        self.assertIn("page.reload(", src)
+        self.assertLess(src.index("page.reload("), src.index("ROWS_BODY"))
+
+    def test_web_navigation_uses_long_timeout(self):
+        # ego-browser 的 goto/reload 默认 15s，Gmail 首屏常超时 —— 必须显式放宽
+        import inspect
+        for fn in (self.mc.web_search, self.mc.web_read, self.mc.web_stats, self.mc.web_list):
+            src = inspect.getsource(fn)
+            self.assertIn("timeout: 60000", src, f"{fn.__name__} 没放宽导航超时")
 
     def test_search_scope_maps_to_gmail_operators(self):
         import inspect

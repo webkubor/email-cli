@@ -378,7 +378,7 @@ def _ego_signed_in_email() -> str:
     script = r"""
 const task = await taskSpace("mailctl");
 const page = task.page("p1");
-await page.goto("https://mail.google.com/mail/u/0/#inbox");
+await page.goto("https://mail.google.com/mail/u/0/#inbox", { timeout: 60000 });
 await new Promise(r => setTimeout(r, 3500));
 const email = await page.evaluate(() => {
   const btn = document.querySelector('a[aria-label^="Googoue 账号："], a[aria-label*="账号："]');
@@ -424,7 +424,7 @@ def web_list(account: dict, limit: int) -> dict:
     script = r"""
 const task = await taskSpace("mailctl");
 const page = task.page("p1");
-await page.goto("https://mail.google.com/mail/u/0/#inbox");
+await page.goto("https://mail.google.com/mail/u/0/#inbox", { timeout: 60000 });
 await new Promise(r => setTimeout(r, 4000));
 const rows = await page.evaluate(() => {
 ROWS_BODY
@@ -446,7 +446,7 @@ def web_read(account: dict, thread_id: str) -> dict:
     script = r"""
 const task = await taskSpace("mailctl");
 const page = task.page("p1");
-await page.goto("https://mail.google.com/mail/u/0/#inbox/" + "THREAD_ID");
+await page.goto("https://mail.google.com/mail/u/0/#inbox/" + "THREAD_ID", { timeout: 60000 });
 await new Promise(r => setTimeout(r, 5000));
 const info = await page.evaluate(() => {
   // 主题：会话头 h2 有多个（工具栏里的"搜索"也在其中），取有邮件主题的那个
@@ -475,7 +475,7 @@ def web_stats(account: dict) -> dict:
     script = r"""
 const task = await taskSpace("mailctl");
 const page = task.page("p1");
-await page.goto("https://mail.google.com/mail/u/0/#inbox");
+await page.goto("https://mail.google.com/mail/u/0/#inbox", { timeout: 60000 });
 await new Promise(r => setTimeout(r, 4000));
 const info = await page.evaluate(() => {
   // 页面里的收件箱 tab 文本形如「收件箱 (229)」，比标题稳
@@ -638,9 +638,9 @@ def web_search(account: dict, query: str, limit: int, scope: str = "subject") ->
     script = r"""
 const task = await taskSpace("mailctl");
 const page = task.page("p1");
-await page.goto("https://mail.google.com/mail/u/0/#search/" + encodeURIComponent(TERM));
+await page.goto("https://mail.google.com/mail/u/0/#search/" + encodeURIComponent(TERM), { timeout: 60000 });
 // SPA 不重渲染，必须 reload 才能拿到搜索结果（否则是上一次的收件箱行）
-await page.reload();
+await page.reload({ timeout: 60000 });
 await new Promise(r => setTimeout(r, 5000));
 const rows = await page.evaluate(() => {
 ROWS_BODY
