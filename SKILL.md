@@ -36,17 +36,21 @@ description: 多邮箱账号管理 CLI：列出 Apple Mail 与 Chrome 已登录�
 mailctl 不负责新建邮箱（账号设置必须在网页里点）。新账号接入后：
 
 - **要在 mailctl 里能读**：在 Apple Mail「账户」里加这个邮箱（IMAP），之后 `mailctl accounts` 会自动看到它。
-- **只要能列信就够**：Chrome 里登录该账号即可，mailctl 走 web 通道自动识别。
+- **只在 Chrome 登录也行**：走 web 通道，列信、搜信、读正文都支持，只是不能标记已读。
 - 两种方式都不生效时，mailctl 不会假装支持 —— 会明确报「找不到账号」。
 
 ## 读信通道
 
-| 通道 | 覆盖账号 | 说明 |
-|---|---|---|
-| `mail` | Apple Mail 已配置的账号 | 本机 AppleScript/JXA 走系统邮箱，无需额外凭据 |
-| `web` | 只在浏览器登录的账号（如 vex） | ego-browser 打开 Gmail 网页取列表，**只能列不能读正文** |
+| 通道 | 覆盖账号 | 列信 | 搜信 | 读正文 | 标记已读 |
+|---|---|---|---|---|---|
+| `mail` | Apple Mail 已配置的账号 | ✅ | ✅ | ✅ | ✅ |
+| `web` | 只在浏览器登录的账号（如 vex） | ✅ | ✅ | ✅ | ❌ |
 
 `mailctl accounts` 会标出每个账号走的哪条通道。
+
+web 通道的读法：先 `list` 拿到每行的 `thread=<id>`，再 `read --id N` 用它拼出会话 URL
+（`/mail/u/0/#inbox/<thread-id>`）打开取正文。Gmail 列表页与搜索结果页的 DOM 不一样，
+提取脚本带多级回退（`span.bqe` → 主题单元格去掉预览片段），但 Gmail 改版可能要重新调。
 
 ## 硬约束（实测，别绕过）
 

@@ -251,32 +251,12 @@ def resolve_account(accounts: list[dict], wanted: str) -> dict:
     raise MailctlError(f"找不到账号 {wanted}。已知账号: {known}")
 
 
-def web_list(account: dict, limit: int) -> dict:
-    """web 通道：用 ego-browser 打开 Gmail 网页列最近邮件（只能列，不能读正文）。"""
-    if not shutil.which("ego-browser"):
-        raise MailctlError("web 通道需要 ego-browser，未找到")
-    script = r"""
-const task = await taskSpace("mailctl");
-const page = task.page("p1");
-await page.goto("https://mail.google.com/mail/u/0/#inbox");
-await new Promise(r => setTimeout(r, 4000));
-const rows = await page.evaluate(() => {
-  const out = [];
-  for (const tr of document.querySelectorAll("tr.zA")) {
-    const tds = tr.querySelectorAll("td");
-    if (tds.length < 8) continue;
-    // Gmail 列表行：td[3]=发件人, td[4] 内 span.bqe=主题, td[7]=日期
-    const sender = (tr.querySelector("span.zF") || tds[3]).innerText.replace(/\s+/g, " ").trim();
-    const subjectEl = tr.querySelector("span.bqe") || tds[4].querySelector("span.y2") || tds[4];
-    const subject = subjectEl.innerText.replace(/\s+/g, " ").trim();
-    const date = (tr.querySelector("span.xW") || tds[7]).innerText.replace(/\s+/g, " ").trim();
-    out.push({sender, subject, date});
-  }
-  return out.slice(0, LIMIT);
-});
-console.log(JSON.stringify({ok: true, title: await page.evaluate(() => document.title), rows}));
-"""
-    script = script.replace("LIMIT", str(max(1, min(limit, 50))))
+def _run_ego(script: str) -> dict:
+    """跑一段 ego-browser 脚本并解析回 JSON。
+
+    ego-browser 把脚本 console.log 的结果写到 stderr（stdout 为空），
+    两处都扫一遍，别只挑一个。
+    """
     proc = subprocess.run(
         ["ego-browser", "nodejs", "-e", script],
         capture_output=True,
@@ -285,7 +265,6 @@ console.log(JSON.stringify({ok: true, title: await page.evaluate(() => document.
     )
     if proc.returncode != 0:
         raise MailctlError(f"ego-browser 失败: {(proc.stderr or proc.stdout).strip()[:300]}")
-    # ego-browser 把脚本的 JSON 结果写到 stderr（stdout 为空），两处都扫一遍
     payload = None
     for stream in (proc.stdout, proc.stderr):
         for line in (stream or "").splitlines():
@@ -298,6 +277,98 @@ console.log(JSON.stringify({ok: true, title: await page.evaluate(() => document.
     if payload is None:
         raise MailctlError(f"ego-browser 输出无法解析: {(proc.stdout or proc.stderr)[:300]}")
     return payload
+
+
+WEB_ROWS_BODY = r"""
+// Gmail 列表行 / 搜索结果行的字段提取。
+// 实测两种页面的 DOM 不同：
+//   - 收件箱行：span.bqe=纯主题；带 data-legacy-thread-id 的元素可能是主题，也可能是预览
+//   - 搜索结果行：span.bqe 缺失，span.zF 可能为空，发件人与主题挤在同一个单元格里
+// 所以每项都要多级回退，不能只认一个选择器。
+//
+// 这段是**内联**进 page.evaluate 回调的：evaluate 在 Page 上下文执行，
+// 外面定义的函数在页面里不可见（实测 ReferenceError: extractRows is not defined）。
+const out = [];
+for (const tr of document.querySelectorAll("tr.zA")) {
+  const tds = tr.querySelectorAll("td");
+  if (tds.length < 8) continue;
+  const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
+
+  // 发件人：span.zF 最准；缺失时取 td[3] 逗号前的部分
+  const zf = tr.querySelector("span.zF");
+  let sender = zf ? clean(zf.innerText) : "";
+  if (!sender) {
+    const cell3 = clean(tds[3].innerText);
+    sender = cell3.split(",")[0].trim();
+  }
+
+  // 主题：span.bqe 是纯主题；没有就用主题区单元格去掉 " - 预览片段"
+  const bqe = tr.querySelector("span.bqe");
+  const subject = bqe
+    ? clean(bqe.innerText)
+    : clean(tds[4].innerText).split(" - ")[0].trim();
+
+  const date = clean((tr.querySelector("span.xW") || tds[7]).innerText);
+  const idHost = tr.querySelector("[data-legacy-thread-id]");
+  const threadId = idHost ? (idHost.getAttribute("data-legacy-thread-id") || "") : "";
+  out.push({sender, subject, date, threadId});
+}
+"""
+
+
+def web_list(account: dict, limit: int) -> dict:
+    """web 通道：用 ego-browser 打开 Gmail 网页列最近邮件。
+
+    同时抓每行的 thread-id —— 它是后续 read 用 URL 直接定位到这封邮件的钥匙
+    （Gmail 的会话 URL 形如 /mail/u/0/#inbox/<thread-id>）。
+    """
+    if not shutil.which("ego-browser"):
+        raise MailctlError("web 通道需要 ego-browser，未找到")
+    script = r"""
+const task = await taskSpace("mailctl");
+const page = task.page("p1");
+await page.goto("https://mail.google.com/mail/u/0/#inbox");
+await new Promise(r => setTimeout(r, 4000));
+const rows = await page.evaluate(() => {
+ROWS_BODY
+  return out.slice(0, LIMIT);
+});
+console.log(JSON.stringify({ok: true, title: await page.evaluate(() => document.title), rows}));
+"""
+    script = script.replace("LIMIT", str(max(1, min(limit, 50))))
+    script = script.replace("ROWS_BODY", WEB_ROWS_BODY)
+    return _run_ego(script)
+
+
+def web_read(account: dict, thread_id: str) -> dict:
+    """web 通道读正文：用 thread-id 拼出会话 URL 打开，取正文纯文本。"""
+    if not thread_id:
+        raise MailctlError("该行没有 thread-id，无法定位正文；先跑 mailctl list 看 thread 字段")
+    if not shutil.which("ego-browser"):
+        raise MailctlError("web 通道需要 ego-browser，未找到")
+    script = r"""
+const task = await taskSpace("mailctl");
+const page = task.page("p1");
+await page.goto("https://mail.google.com/mail/u/0/#inbox/" + "THREAD_ID");
+await new Promise(r => setTimeout(r, 5000));
+const info = await page.evaluate(() => {
+  // 主题：会话头 h2 有多个（工具栏里的"搜索"也在其中），取有邮件主题的那个
+  const h2s = [...document.querySelectorAll("h2")].map(e => e.innerText.trim()).filter(Boolean);
+  const subject = h2s.find(t => t !== "搜索" && t !== "Gmail" && t.length > 3) || h2s[0] || "";
+  const bodyEl = document.querySelector(".adn.ads") || document.querySelector(".ii.gt");
+  const senderEl = document.querySelector(".gD[email]");
+  return {
+    title: document.title,
+    subject,
+    sender: senderEl ? senderEl.getAttribute("email") : "",
+    body: bodyEl ? bodyEl.innerText.replace(/\n{3,}/g, "\n\n").trim() : ""
+  };
+});
+console.log(JSON.stringify({ok: true, mail: info}));
+"""
+    script = script.replace("THREAD_ID", thread_id)
+    payload = _run_ego(script)
+    return payload.get("mail", {})
 
 
 def print_accounts(accounts: list[dict]) -> None:
@@ -348,7 +419,8 @@ def cmd_list(args: argparse.Namespace) -> int:
         payload = web_list(acc, args.limit)
         print(f"# {payload.get('title', '')}")
         for i, row in enumerate(payload.get("rows", [])):
-            print(f"[{i}] {row.get('date','')} | {row.get('sender','')} | {row.get('subject','')}")
+            print(f"[{i}] {row.get('date','')} | {row.get('sender','')} | {row.get('subject','')}"
+                  f" | thread={row.get('threadId','')}")
         return 0
     result = run_jxa({
         "op": "list", "account": acc["display"], "folder": args.folder, "limit": args.limit,
@@ -360,10 +432,37 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def web_search(account: dict, query: str, limit: int) -> dict:
+    """web 通道搜索：用 Gmail 网页自带搜索框，服务端索引，比抓 DOM 快。"""
+    if not shutil.which("ego-browser"):
+        raise MailctlError("web 通道需要 ego-browser，未找到")
+    script = r"""
+const task = await taskSpace("mailctl");
+const page = task.page("p1");
+await page.goto("https://mail.google.com/mail/u/0/#search/" + encodeURIComponent(QUERY));
+await new Promise(r => setTimeout(r, 4500));
+const rows = await page.evaluate(() => {
+ROWS_BODY
+  return out.slice(0, LIMIT);
+});
+console.log(JSON.stringify({ok: true, title: await page.evaluate(() => document.title), rows}));
+"""
+    script = script.replace("LIMIT", str(max(1, min(limit, 50))))
+    script = script.replace("QUERY", json.dumps(query))
+    script = script.replace("ROWS_BODY", WEB_ROWS_BODY)
+    return _run_ego(script)
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     acc = resolve_account(collect_accounts(), args.account)
     if acc["channel"] == "web":
-        raise MailctlError("web 通道暂不支持搜索；该账号请在浏览器里搜，或先在 Apple Mail 配置")
+        payload = web_search(acc, args.query, args.limit)
+        rows = payload.get("rows", [])
+        print(f"# 命中 {len(rows)} 封（显示前 {len(rows)} 封）· {payload.get('title','')}")
+        for i, row in enumerate(rows):
+            print(f"[{i}] {row.get('date','')} | {row.get('sender','')} | {row.get('subject','')}"
+                  f" | thread={row.get('threadId','')}")
+        return 0
     result = run_jxa({
         "op": "search", "account": acc["display"], "folder": args.folder,
         "query": args.query, "scope": args.scope, "limit": args.limit,
@@ -379,7 +478,22 @@ def cmd_search(args: argparse.Namespace) -> int:
 def cmd_read(args: argparse.Namespace) -> int:
     acc = resolve_account(collect_accounts(), args.account)
     if acc["channel"] == "web":
-        raise MailctlError("web 通道只能列信，读正文请在浏览器打开")
+        # web 通道用 thread-id 定位：list 输出里的 thread 字段就是钥匙
+        listing = web_list(acc, max(args.id + 1, 10))
+        rows = listing.get("rows", [])
+        if args.id >= len(rows):
+            raise MailctlError(f"序号 {args.id} 超出范围（web 通道可见 {len(rows)} 封）")
+        row = rows[args.id]
+        mail = web_read(acc, row.get("threadId", ""))
+        print(f"主题: {mail.get('subject') or row.get('subject','')}")
+        print(f"发件人: {mail.get('sender') or row.get('sender','')}")
+        print(f"时间: {row.get('date','')}")
+        print("-" * 60)
+        body = mail.get("body", "")
+        if not body:
+            raise MailctlError("正文为空（页面结构可能变了，或该邮件是纯附件）")
+        print(body[: args.max_chars])
+        return 0
     result = run_jxa({
         "op": "list", "account": acc["display"], "folder": args.folder,
         "limit": args.id + 1,
