@@ -9,4 +9,5 @@ All notable changes to email-cli.
   - 两条读信通道：Apple Mail（`osascript`）与 Chrome 已登录账号（`ego-browser` + Gmail 网页）。
   - `--account` 可省略：省略即一次扫全部可读账号，单账号失败不打断其他账号。
   - web 通道读信前核对浏览器登录身份，避免读到别人的信箱。
+  - 放宽 ego-browser 导航超时（15s → 60s），修复 Gmail 首屏超时导致 web 通道搜信/读信不可用。
   - `SKILL.md` 供 Agent 使用，`install.sh` 幂等安装 CLI 与 skill。
