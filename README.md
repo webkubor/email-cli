@@ -75,7 +75,23 @@ mailtui                   # 打开终端界面
 所以「界面上看到的」和「命令输出的」永远是同一份。Agent 用 `mailctl ... --json`
 拿到的也是这份数据。
 
-非交互体检：`mailtui --dump` 把界面渲染成纯文本（不开终端也能看布局）。
+非交互体检：`mailtui --dump` 把界面渲染成纯文本（不开终端也能看布局），
+带颜色 —— 跟真终端长得一样，调试时看到的就是实际效果。
+
+### 颜色
+
+CLI 与 TUI **共用同一套颜色定义**（在 `mailctl` 的 `COLOR` 表里），不会出现两处各写一套：
+
+| 颜色 | 含义 |
+|---|---|
+| 品红 | 标题、账号名 |
+| 青色 | 通道名、正文元信息 |
+| 黄色 | 未读 |
+| 灰色 | 次要信息（日期、计数、快捷键提示） |
+| 绿色 | Gmail 账号 |
+
+颜色**只在终端里上色**：管道输出、`NO_COLOR` 环境变量、非 TTY 一律输出纯文本 ——
+Agent 读到的必须是干净文本。强制上色用 `MAILCTL_FORCE_COLOR=1`。
 
 ## 用法
 
@@ -138,6 +154,11 @@ Claude Code / Codex / agents / DSH / magpie / hermes / gemini / antigravity 的 
 ```bash
 python3 -I -m unittest discover -s tests -v
 ```
+
+## 相关文档
+
+- [本机 GitHub 开源项目盘点](docs/repo-inventory.md) — 33 个 GitHub 仓库全景，
+  含与 `lite-browser` 的功能重叠分析与 `dotfiles` 定位说明
 
 ## License
 
