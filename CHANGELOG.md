@@ -2,7 +2,7 @@
 
 All notable changes to email-cli.
 
-## 0.1.0 - 2026-11-28
+## [0.1.0] - 2026-11-28
 
 - **首次发布**：从 dotfiles 仓独立成仓（`gitlab.com/webkubor/dotfiles` → `email-cli`）。
   - `mailctl` CLI：清点账号、列信、搜信、读正文、提取验证码、标记已读、统计。
