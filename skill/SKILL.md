@@ -1,7 +1,7 @@
 ---
 name: mailctl
 description: "本机多邮箱账号管理：一台 Mac 上同时有 Apple Mail 配好的几个 Gmail/Google/163 账号、Chrome 里登录的几个 Gmail，跨应用查信没有单一入口。mailctl 把『我有哪些邮箱 / 哪个邮箱最近收了什么 / 有没有某封邮件 / 验证码是多少 / 哪个文件夹有多少封』变成一条命令，可一次扫全部账号。发信走 cs mail send。触发词：邮箱、邮件、收件箱、Gmail、谷歌邮箱、验证码、订阅邮件、账单邮件、未读、哪个邮箱、邮件提醒、GitHub 通知、GitLab 通知、mailctl。"
-version: 0.3.0
+version: 0.3.1
 license: MIT
 author: webkubor
 category: devops
@@ -93,6 +93,12 @@ mailctl 不负责新建邮箱（账号设置必须在网页里点）。新账号
 
 web 通道的读法：先 `list` 拿到每行的 `thread=<id>`，再 `read --id N` 用它拼出会话 URL
 （`/mail/u/0/#inbox/<thread-id>`）打开取正文。
+
+**web 通道会先核对身份**：它走的是浏览器当前会话，不是「按账号选 Chrome profile」。
+每次读之前先读出浏览器里实际登录的邮箱，和请求的账号不一致就直接报错、不返回任何信
+（静默读到别人的信箱比报错更坏）。读不到登录身份同样报错，不默认「就当是第一个账号」。
+本机目前只有一个浏览器登录的账号（vex），所以这条护栏暂时看不出效果，
+但换第二个浏览器账号时会立刻生效。
 
 web 通道的搜索有两个实测出来的坑（已修，别绕过）：
 

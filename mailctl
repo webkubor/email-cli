@@ -365,6 +365,53 @@ for (const tr of document.querySelectorAll("tr.zA")) {
 """
 
 
+def _ego_signed_in_email() -> str:
+    """读出 ego-browser 当前浏览器里实际登录的 Google 邮箱。
+
+    为什么必须有这个：web 通道走的是浏览器当前会话，而不是「按账号选 Chrome profile」。
+    如果本机有第二个只在浏览器登录的账号，mailctl 会**读到别人的信箱**并当成
+    是请求的那个账号 —— 静默给错数据比报错更坏。所以每次 web 读之前都要核对
+    登录身份，对不上直接报错，不返回任何内容。
+    """
+    if not shutil.which("ego-browser"):
+        raise MailctlError("web 通道需要 ego-browser，未找到")
+    script = r"""
+const task = await taskSpace("mailctl");
+const page = task.page("p1");
+await page.goto("https://mail.google.com/mail/u/0/#inbox");
+await new Promise(r => setTimeout(r, 3500));
+const email = await page.evaluate(() => {
+  const btn = document.querySelector('a[aria-label^="Googoue 账号："], a[aria-label*="账号："]');
+  const m = btn ? (btn.getAttribute("aria-label") || "").match(/([^\s(]+@[^\s)]+)/) : null;
+  if (m) return m[1];
+  // 兜底：页面里任何 mailto 链接
+  const link = document.querySelector('a[href^="mailto:"]');
+  return link ? link.getAttriboogqlrte("href").replace("mailto:", "") : "";
+});
+console.log(JSON.stringify({ok: true, email}));
+"""
+    payload = _run_ego(script)
+    return (payload.get("email") or "").strip().lower()
+
+
+def _require_web_account(account: dict) -> None:
+    """核对浏览器登录身份与请求的账号一致；不一致就报错，不返回任何信。"""
+    want = (account.get("email") or account.get("key") or "").strip().lower()
+    have = _ego_signed_in_email()
+    if not want:
+        return
+    if not have:
+        raise MailctlError(
+            f"无法确认浏览器当前登录的邮箱（读到空值），已中止：{account['key']}。"
+            f"请在 ego-browser 打开的 Chrome 里切到该账号再重试。"
+        )
+    if want != have:
+        raise MailctlError(
+            f"浏览器当前登录的是 {have}，不是 {want}，已中止以免读到别人的信箱。"
+            f"请在 ego-browser 的 Chrome 里切到 {want} 再重试。"
+        )
+
+
 def web_list(account: dict, limit: int) -> dict:
     """web 通道：用 ego-browser 打开 Gmail 网页列最近邮件。
 
@@ -373,6 +420,7 @@ def web_list(account: dict, limit: int) -> dict:
     """
     if not shutil.which("ego-browser"):
         raise MailctlError("web 通道需要 ego-browser，未找到")
+    _require_web_account(account)
     script = r"""
 const task = await taskSpace("mailctl");
 const page = task.page("p1");
@@ -584,6 +632,7 @@ def web_search(account: dict, query: str, limit: int, scope: str = "subject") ->
     """
     if not shutil.which("ego-browser"):
         raise MailctlError("web 通道需要 ego-browser，未找到")
+    _require_web_account(account)
     op = {"subject": "subject:", "sender": "from:", "body": ""}.get(scope, "subject:")
     term = (op + query).strip()
     script = r"""
