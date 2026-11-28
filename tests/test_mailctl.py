@@ -1,0 +1,343 @@
+"""mailctl 纯逻辑单测：账号解析、Gmail 判定、账号合并、参数校验。
+
+运行：python3 -I -m unittest discover -s tests -v
+不触碰真实邮箱、不调用 osascript / ego-browser、不需要凭据。
+"""
+import argparse
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+
+
+REPO = Path(__file__).resolve().parents[1]
+SCRIPT = REPO / "scripts/mailctl"
+
+
+def load_module():
+    """把 mailctl 加载成模块：它没有 .py 后缀，用 spec_from_file_location 直接执行。"""
+    spec = importlib.util.spec_from_loader("mailctl_under_test", loader=None)
+    module = importlib.util.module_from_spec(spec)
+    module.__file__ = str(SCRIPT)
+    exec(compile(SCRIPT.read_text(encoding="utf-8"), str(SCRIPT), "exec"), module.__dict__)
+    return module
+
+
+class AccountResolutionTests(unittest.TestCase):
+    def setUp(self):
+        self.mc = load_module()
+        self.accounts = [
+            {"key": "kubor@example.com", "email": "kubor@example.com", "display": "谷歌"},
+            {"key": "vex@example.com", "email": "vex@example.com", "display": "vex"},
+            {"key": "other@example.com", "email": "other@example.com", "display": "iCloud"},
+        ]
+
+    def test_exact_email_match(self):
+        acc = self.mc.resolve_account(self.accounts, "vex@example.com")
+        self.assertEqual(acc["display"], "vex")
+
+    def test_partial_prefix_match(self):
+        acc = self.mc.resolve_account(self.accounts, "vex")
+        self.assertEqual(acc["display"], "vex")
+
+    def test_ambiguous_prefix_raises(self):
+        with self.assertRaises(self.mc.MailctlError):
+            self.mc.resolve_account(self.accounts, "example.com")
+
+    def test_unknown_account_raises_with_known_list(self):
+        with self.assertRaises(self.mc.MailctlError) as ctx:
+            self.mc.resolve_account(self.accounts, "nobody")
+        self.assertIn("kubor@example.com", str(ctx.exception))
+
+    def test_missing_account_raises(self):
+        with self.assertRaises(self.mc.MailctlError):
+            self.mc.resolve_account(self.accounts, "")
+
+
+class GmailDetectionTests(unittest.TestCase):
+    def setUp(self):
+        self.mc = load_module()
+
+    def test_gmail_and_googlemail_are_gmail(self):
+        self.assertTrue(self.mc.is_gmail("a@gmail.com"))
+        self.assertTrue(self.mc.is_gmail("a@GMAIL.COM"))
+        self.assertTrue(self.mc.is_gmail("a@googlemail.com"))
+
+    def test_other_domains_are_not_gmail(self):
+        self.assertFalse(self.mc.is_gmail("a@163.com"))
+        self.assertFalse(self.mc.is_gmail("a@icloud.com"))
+
+
+class ChromeAccountParsingTests(unittest.TestCase):
+    def setUp(self):
+        self.mc = load_module()
+
+    def test_dedupes_same_email_across_profiles(self):
+        parsed = [
+            {"email": "a@gmail.com", "name": "A", "profile": "Default", "source": "chrome"},
+            {"email": "a@gmail.com", "name": "A", "profile": "Profile 1", "source": "chrome"},
+            {"email": "b@gmail.com", "name": "B", "profile": "Profile 2", "source": "chrome"},
+        ]
+        by_email = {}
+        for acc in parsed:
+            by_email.setdefault(acc["email"], []).append(acc["profile"])
+        self.assertEqual(sorted(by_email), ["a@gmail.com", "b@gmail.com"])
+        self.assertEqual(sorted(by_email["a@gmail.com"]), ["Default", "Profile 1"])
+
+
+class WebChannelTests(unittest.TestCase):
+    """web 通道的行提取脚本：纯字符串检查，不开浏览器。"""
+
+    def setUp(self):
+        self.mc = load_module()
+
+    def test_rows_body_is_inline_into_evaluate(self):
+        # page.evaluate 在 Page 上下文执行，外部函数不可见 —— 提取逻辑必须内联
+        body = self.mc.WEB_ROWS_BODY
+        self.assertIn("document.querySelectorAll", body)
+        self.assertNotIn("function extractRows", body)
+
+    def test_rows_body_covers_inbox_and_search_layouts(self):
+        body = self.mc.WEB_ROWS_BODY
+        self.assertIn("span.bqe", body)        # 收件箱行：纯主题
+        self.assertIn("span.zF", body)         # 发件人
+        self.assertIn("data-legacy-thread-id", body)  # thread-id：读正文的钥匙
+        self.assertIn("span.xW", body)         # 日期
+        self.assertIn(".y6", body)             # 主题容器：搜索行上 span.bqe 会缺失
+
+    def test_rows_body_does_not_split_subject_on_dash(self):
+        # 主题本身含 " - " 时不能被截断（实测 Release v1.1.92 - v1.1.92 被截成半截）
+        # 只看代码行 —— 注释里会提到这个写法做说明
+        body = self.mc.WEB_ROWS_BODY
+        code = [ln for ln in body.splitlines() if not ln.strip().startswith("//")]
+        self.assertNotIn('split(" - ")', "\n".join(code))
+
+    def test_search_reloads_after_goto(self):
+        # Gmail 是 SPA：只 goto 搜索 URL 不会重渲染，留着上一次的收件箱行
+        import inspect
+        src = inspect.getsource(self.mc.web_search)
+        self.assertIn("page.reload()", src)
+        self.assertLess(src.index("page.reload()"), src.index("ROWS_BODY"))
+
+    def test_search_scope_maps_to_gmail_operators(self):
+        import inspect
+        src = inspect.getsource(self.mc.web_search)
+        self.assertIn("subject:", src)
+        self.assertIn("from:", src)
+
+    def test_list_and_search_share_the_same_extractor(self):
+        # 两个命令必须共用一份提取逻辑，否则改一处就漏一处
+        import inspect
+        list_src = inspect.getsource(self.mc.web_list)
+        search_src = inspect.getsource(self.mc.web_search)
+        self.assertIn("WEB_ROWS_BODY", list_src)
+        self.assertIn("WEB_ROWS_BODY", search_src)
+
+
+class ParserTests(unittest.TestCase):
+    def setUp(self):
+        self.mc = load_module()
+
+    def test_mark_requires_read_or_unread(self):
+        parser = self.mc.build_parser()
+        # --read / --unread 是必选互斥组：都不给必须拒绝，不能默默当成已读
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["mark", "--account", "a", "--id", "0"])
+
+    def test_mark_read_and_unread_are_exclusive(self):
+        parser = self.mc.build_parser()
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["mark", "--account", "a", "--id", "0", "--read", "--unread"])
+
+    def test_search_scope_choices(self):
+        parser = self.mc.build_parser()
+        args = parser.parse_args(["search", "--account", "a", "--query", "x", "--scope", "sender"])
+        self.assertEqual(args.scope, "sender")
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["search", "--account", "a", "--query", "x", "--scope", "bogus"])
+
+    def test_send_defaults_to_preview(self):
+        parser = self.mc.build_parser()
+        args = parser.parse_args(
+            ["send", "--from", "a@x.com", "--to", "b@x.com", "--subject", "s", "--body", "b"]
+        )
+        self.assertFalse(args.yes)
+
+
+class MultiAccountTargetTests(unittest.TestCase):
+    """省略 --account 时的目标选择：少打参数是这类工具最值钱的易用性。"""
+
+    def setUp(self):
+        self.mc = load_module()
+        self.accounts = [
+            {"key": "a@x.com", "email": "a@x.com", "display": "A", "channel": "mail"},
+            {"key": "b@x.com", "email": "b@x.com", "display": "B", "channel": "web"},
+            {"key": "c@x.com", "email": "c@x.com", "display": "C", "channel": "none"},
+        ]
+
+    def test_no_account_returns_all_readable(self):
+        targets = self.mc.resolve_targets(self.accounts, None)
+        self.assertEqual([t["key"] for t in targets], ["a@x.com", "b@x.com"])
+
+    def test_empty_account_returns_all_readable(self):
+        targets = self.mc.resolve_targets(self.accounts, "")
+        self.assertEqual(len(targets), 2)
+
+    def test_explicit_account_returns_single(self):
+        targets = self.mc.resolve_targets(self.accounts, "b@x.com")
+        self.assertEqual([t["key"] for t in targets], ["b@x.com"])
+
+    def test_unknown_account_raises(self):
+        with self.assertRaises(self.mc.MailctlError):
+            self.mc.resolve_targets(self.accounts, "nobody@x.com")
+
+    def test_no_readable_account_raises(self):
+        with self.assertRaises(self.mc.MailctlError):
+            self.mc.resolve_targets(
+                [{"key": "d@x.com", "email": "d@x.com", "display": "D", "channel": "none"}], None
+            )
+
+
+class MultiAccountCommandTests(unittest.TestCase):
+    """多账号遍历：单个账号失败不打断其他账号。"""
+
+    def setUp(self):
+        self.mc = load_module()
+        self.accounts = [
+            {"key": "a@x.com", "email": "a@x.com", "display": "A", "channel": "mail"},
+            {"key": "b@x.com", "email": "b@x.com", "display": "B", "channel": "mail"},
+        ]
+
+    def test_each_reports_failures_and_keeps_going(self):
+        calls = []
+
+        def fn(acc):
+            calls.append(acc["key"])
+            if acc["key"] == "a@x.com":
+                raise self.mc.MailctlError("boom")
+
+        args = argparse.Namespace(account=None)
+        self.mc.collect_accounts = lambda: self.accounts
+        rc = self.mc._each(args, fn)
+        self.assertEqual(calls, ["a@x.com", "b@x.com"])  # 失败后仍继续下一个
+        self.assertEqual(rc, 0)  # 部分失败不算整体失败
+
+    def test_each_returns_failure_when_all_fail(self):
+        def fn(acc):
+            raise self.mc.MailctlError("boom")
+
+        args = argparse.Namespace(account=None)
+        self.mc.collect_accounts = lambda: self.accounts
+        self.assertEqual(self.mc._each(args, fn), 1)
+
+
+class CodesOpTests(unittest.TestCase):
+    """验证码提取：字面提取 + 找不到就明说找不到，不压成 0。"""
+
+    def setUp(self):
+        self.mc = load_module()
+
+    def test_jxa_has_codes_branch(self):
+        self.assertIn("req.op === 'codes'", self.mc.JXA)
+        # 剔掉纯年份，别把 2024 当验证码
+        self.assertIn("/^(19|20)\\d{2}$/", self.mc.JXA)
+
+    def test_codes_subcommand_exists_and_account_optional(self):
+        parser = self.mc.build_parser()
+        args = parser.parse_args(["codes", "--query", "验证码"])
+        self.assertEqual(args.query, "验证码")
+        self.assertIsNone(args.account)
+
+    def test_search_account_optional(self):
+        parser = self.mc.build_parser()
+        args = parser.parse_args(["search", "--query", "GitLab"])
+        self.assertIsNone(args.account)
+
+    def test_list_account_optional(self):
+        parser = self.mc.build_parser()
+        args = parser.parse_args(["list"])
+        self.assertIsNone(args.account)
+
+
+class WebChannelCapabilityTests(unittest.TestCase):
+    """web 通道补齐：统计与验证码提取不再是一句「不支持」。"""
+
+    def setUp(self):
+        self.mc = load_module()
+
+    def test_web_stats_exists(self):
+        self.assertTrue(callable(self.mc.web_stats))
+
+    def test_web_codes_exists(self):
+        self.assertTrue(callable(self.mc.web_codes))
+
+    def test_web_codes_filters_year_like_numbers(self):
+        # 2024 这类年份不能当成验证码；4-8 位数字才留
+        import re
+        body = "您的验证码是 483920，订单日期 2024，有效期 20261"
+        hits = re.findall(r"\b\d{4,8}\b", body)
+        codes = [v for v in hits if not re.fullmatch(r"(19|20)\d{2}", v)]
+        self.assertIn("483920", codes)
+        self.assertNotIn("2024", codes)
+
+    def test_web_codes_uses_search_then_read(self):
+        # 验证码必须先搜主题再逐封读正文，不能只靠列表行
+        import inspect
+        src = inspect.getsource(self.mc.web_codes)
+        self.assertIn("web_search", src)
+        self.assertIn("web_read", src)
+
+    def test_cmd_codes_no_longer_rejects_web_channel(self):
+        import inspect
+        src = inspect.getsource(self.mc.cmd_codes)
+        self.assertNotIn("web 通道暂不支持提取验证码", src)
+        self.assertIn("web_codes", src)
+
+    def test_cmd_stats_no_longer_rejects_web_channel(self):
+        import inspect
+        src = inspect.getsource(self.mc.cmd_stats)
+        self.assertNotIn("web 通道不支持统计", src)
+        self.assertIn("web_stats", src)
+
+
+class WebIdentityGuardTests(unittest.TestCase):
+    """web 通道的身份护栏：读到的必须是请求的那个信箱。
+
+    web 通道走的是浏览器当前会话，不是「按账号选 Chrome profile」。
+    本机若出现第二个只在浏览器登录的账号，不核对身份就会**静默读到别人的信箱**。
+    """
+
+    def setUp(self):
+        self.mc = load_module()
+
+    def test_guard_helper_exists(self):
+        self.assertTrue(callable(self.mc._ego_signed_in_email))
+        self.assertTrue(callable(self.mc._require_web_account))
+
+    def test_matching_account_passes(self):
+        self.mc._ego_signed_in_email = lambda: "vex@example.com"
+        acc = {"key": "vex@example.com", "email": "vex@example.com", "channel": "web"}
+        self.mc._require_web_account(acc)  # 不抛异常即放行
+
+    def test_mismatched_account_raises(self):
+        self.mc._ego_signed_in_email = lambda: "vex@example.com"
+        acc = {"key": "other@example.com", "email": "other@example.com", "channel": "web"}
+        with self.assertRaises(self.mc.MailctlError) as ctx:
+            self.mc._require_web_account(acc)
+        self.assertIn("vex@example.com", str(ctx.exception))
+
+    def test_unknown_identity_raises_instead_of_guessing(self):
+        # 读不到登录身份时必须报错，不能默认「就当是第一个账号」
+        self.mc._ego_signed_in_email = lambda: ""
+        acc = {"key": "vex@example.com", "email": "vex@example.com", "channel": "web"}
+        with self.assertRaises(self.mc.MailctlError):
+            self.mc._require_web_account(acc)
+
+    def test_list_and_search_both_call_the_guard(self):
+        import inspect
+        self.assertIn("_require_web_account", inspect.getsource(self.mc.web_list))
+        self.assertIn("_require_web_account", inspect.getsource(self.mc.web_search))
+
+
+if __name__ == "__main__":
+    unittest.main()

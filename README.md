@@ -1,0 +1,107 @@
+<div align="center">
+
+# email-cli
+
+### 给**多账号**的邮箱管家
+
+**你有多少个邮箱？散在几个地方？——这个工具一条命令扫完所有账号：列信、搜信、读正文、提验证码、统计、标记已读。**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-black)](./LICENSE)
+[![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)](https://www.apple.com/macos/)
+[![Zero dependencies](https://img.shields.io/badge/dependencies-0-success)](#依赖)
+
+`邮箱` · `多账号` · `Gmail` · `收件箱` · `验证码` · `邮件管理` · `mailctl` · `Apple Mail` · `Chrome`
+
+</div>
+
+## 为什么需要它
+
+同一台 Mac 上，多个邮箱分散在不同地方，跨应用查信没有入口：
+
+| 账号类型 | 在哪 | 跨应用查信的问题 |
+|---|---|---|
+| Apple Mail 已配置 | 系统邮箱（IMAP） | 只能用 Mail.app 看，没有统一入口 |
+| 只在 Chrome 登录 | Gmail 网页 | Mail.app 里根本没有这个号 |
+
+以前想知道「哪个邮箱最近收了什么」「验证码在哪封信里」，得自己一个个切过去。
+`mailctl` 把这层收掉：**省略 `--account` 就是扫全部账号**。
+
+## 安装
+
+```bash
+git clone git@github.com:webkubor/email-cli.git ~/dev/devtools/email-cli
+cd ~/dev/devtools/email-cli && ./install.sh
+```
+
+装两样：`~/.local/bin/mailctl`（CLI 本体，软链）+
+各 Agent 的 skills 目录（skill 文档，软链）。
+
+```bash
+mailctl accounts          # 看看装好了没有
+```
+
+## 用法
+
+```bash
+mailctl accounts                    # 我有哪些邮箱、每个能做什么
+mailctl list --limit 3              # 所有账号最近收了什么
+mailctl search --query GitLab       # 所有账号里搜
+mailctl codes --query 验证码        # 所有账号里找验证码
+mailctl read --account <邮箱> --id 0  # 读某封正文
+mailctl stats                       # 各账号收件箱统计
+mailctl mark --account <邮箱> --id 0 --read   # 标记已读/未读
+mailctl send --from <A> --to <T> --subject <S> --body <B> --yes   # 发信（走 cs mail send）
+```
+
+`--account` **可省略**：省略即遍历所有可读账号，每个账号前打印 `## <账号>（通道）` 分隔，
+单个账号失败不打断其他账号。可写邮箱全名、邮箱前缀（`kubor`、`vex`）或 Apple Mail 账户名（`谷歌`）。
+
+## 两条读信通道
+
+| 通道 | 覆盖账号 | 列信 | 搜信 | 读正文 | 验证码 | 统计 | 标记已读 |
+|---|---|---|---|---|---|---|---|
+| `mail` | Apple Mail 已配置的账号 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `web` | 只在浏览器登录的账号 | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+
+`mailctl accounts` 会标出每个账号走的哪条通道。
+
+web 通道走的是**浏览器当前会话**，所以每次读信前会先核对浏览器里实际登录的是哪个邮箱，
+和请求的账号不一致就直接报错、不返回任何信（静默读到别人的信箱比报错更坏）。
+
+## 接入新账号
+
+本工具不负责新建邮箱（账号设置必须在网页里点）。新账号接入后：
+
+- **要在 mailctl 里能读**：在 Apple Mail「账户」里加这个邮箱（IMAP）。
+- **只在 Chrome 登录也行**：走 web 通道，列信/搜信/读正文/提验证码/统计都支持，只是不能标记已读。
+- 两种方式都不生效时，mailctl 会明确报「找不到账号」，不假装支持。
+
+## 依赖
+
+- Python 3.9+（**只用标准库**，无第三方依赖）
+- macOS（读 Apple Mail 用 `osascript`；web 通道需 `ego-browser`）
+
+## 硬约束（实测，别绕过）
+
+- **读属性逐封懒加载**，约 2–3 秒一封，`--limit` 别开太大。
+- `whose` 过滤走服务端索引（毫秒级）——「先筛后读」比全量扫快两个数量级。
+- Gmail 是 SPA，**只 goto 搜索 URL 不重新渲染**，必须 reload 一次才拿到搜索结果。
+- **不做**：星标、移动、删除、改账号设置（Gmail 的 flagged 属性写入实测报类型转换错误）。
+- 发信只走 `cs mail send`：Gmail 自家 SMTP 在本机被代理链截断（TLS 握手 EOF）。
+
+## 给 Agent 用
+
+`SKILL.md` 是本工具的 Agent 侧说明（触发词、命令表、约束），`install.sh` 会把它软链进
+Claude Code / Codex / agents / DSH / magpie / hermes / gemini / antigravity 的 skills 目录。
+之后直接用自然语言问即可，例如「邮箱里有验证码吗」「帮我看下有没有 GitHub 的通知」。
+
+## 开发
+
+```bash
+python3 -I -m unittest discover -s tests -v
+```
+
+## License
+
+MIT

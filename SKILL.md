@@ -1,13 +1,13 @@
 ---
 name: mailctl
 description: "本机多邮箱账号管理：一台 Mac 上同时有 Apple Mail 配好的几个 Gmail/Google/163 账号、Chrome 里登录的几个 Gmail，跨应用查信没有单一入口。mailctl 把『我有哪些邮箱 / 哪个邮箱最近收了什么 / 有没有某封邮件 / 验证码是多少 / 哪个文件夹有多少封』变成一条命令，可一次扫全部账号。发信走 cs mail send。触发词：邮箱、邮件、收件箱、Gmail、谷歌邮箱、验证码、订阅邮件、账单邮件、未读、哪个邮箱、邮件提醒、GitHub 通知、GitLab 通知、mailctl。"
-version: 0.3.1
+version: 0.1.0
 license: MIT
 author: webkubor
 category: devops
 scope: personal
 platforms: [macos]
-url: https://gitlab.com/webkubor/dotfiles
+url: https://github.com/webkubor/email-cli
 trigger:
   - 管理我的邮箱
   - 看看有哪些邮箱
@@ -140,8 +140,7 @@ Gmail 改版可能要重新调。
 
 ## 归属
 
-- **CLI 本体 + 本技能文档**：`~/dev/ops/dotfiles`（`home/.local/libexec/mailctl/`）——
-  本机基础设施随 dotfiles 走 git。技能文档在 `mailctl/skill/SKILL.md`，
-  `install-skill.sh` 把它软链进 8 个 Agent 的 skills 目录（claude / codex / agents / dsh /
-  magpie / hermes / gemini / antigravity），并登记进 CS 的 `var/skill-roots.txt`，
-  所以 `cs skill list` 与 `cs skill show mailctl` 都能看到。
+- **CLI 本体 + 本技能文档**：本仓 `email-cli`（`scripts/mailctl`、`SKILL.md`）。
+- `install.sh` 把 CLI 软链到 `~/.local/bin/mailctl`，把本仓软链进 8 个 Agent 的 skills 目录
+  （claude / codex / agents / dsh / magpie / hermes / gemini / antigravity），
+  并登记进 CS 的 `var/skill-roots.txt`，所以 `cs skill list` 与 `cs skill show mailctl` 都能看到。
