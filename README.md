@@ -104,7 +104,7 @@ mailctl read --account <邮箱> --id 0  # 读某封正文
 mailctl stats                       # 各账号收件箱统计
 mailctl mark --account <邮箱> --id 0 --read   # 标记已读/未读
 mailctl list --json                 # 机器可读输出（TUI / Agent 用同一份数据）
-mailctl send --from <A> --to <T> --subject <S> --body <B> --yes   # 发信（走 cs mail send）
+mailctl send --from <A> --to <T> --subject <S> --body <B> --yes   # 发信（走 SMTP）
 ```
 
 `--account` **可省略**：省略即遍历所有可读账号，每个账号前打印 `## <账号>（通道）` 分隔，
@@ -141,7 +141,7 @@ web 通道走的是**浏览器当前会话**，所以每次读信前会先核对
 - `whose` 过滤走服务端索引（毫秒级）——「先筛后读」比全量扫快两个数量级。
 - Gmail 是 SPA，**只 goto 搜索 URL 不重新渲染**，必须 reload 一次才拿到搜索结果。
 - **不做**：星标、移动、删除、改账号设置（Gmail 的 flagged 属性写入实测报类型转换错误）。
-- 发信只走 `cs mail send`：Gmail 自家 SMTP 在本机被代理链截断（TLS 握手 EOF）。
+- 发送前设置 `MAILCTL_SMTP_HOST`（隐式 TLS，默认 465，可用 `MAILCTL_SMTP_PORT` 修改）。服务器要求认证时，设置 `MAILCTL_SMTP_USER` 和 `MAILCTL_SMTP_PASSWORD`。省略 `--yes` 只预览，不连接服务器。也可将 `MAILCTL_SEND_BACKEND` 设为一个可执行文件以替代 SMTP；它接收 `--from/--to/--subject/--html-file` 和可选 `--cc`，退出码透传。
 
 ## 给 Agent 用
 

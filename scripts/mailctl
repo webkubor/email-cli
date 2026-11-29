@@ -3,7 +3,7 @@
 mailctl · 多邮箱账号管理 CLI（Apple Mail + Chrome 已登录 Google 账号）。
 
 职责：清点账号、按账号列信/搜信/读正文/标记已读、文件夹统计、统计摘要。
-发信不在本脚本内（走 cs mail send），见 SKILL.md。
+发信通过配置的 SMTP 服务器，默认仅预览。
 
 边界：
 - 读信通道 1 = Apple Mail（AppleScript/JXA，走系统邮箱，无需凭据）
@@ -18,6 +18,11 @@ import argparse
 import json
 import os
 import re
+import html
+import tempfile
+import smtplib
+import ssl
+from email.message import EmailMessage
 import shutil
 import subprocess
 import sys
@@ -1183,17 +1188,6 @@ def cmd_send(args: argparse.Namespace) -> int:
         body = Path(args.body_file).read_text(encoding="utf-8")
     if not body:
         raise MailctlError("必须提供 --body 或 --body-file")
-    html_file = Path("/tmp/mailctl-send.html")
-    html_file.write_text(f"<pre>{body}</pre>", encoding="utf-8")
-    cmd = [
-        "cs", "mail", "send",
-        "--from", args.sender,
-        "--to", args.to,
-        "--subject", args.subject,
-        "--html-file", str(html_file),
-    ]
-    if args.cc:
-        cmd += ["--cc", args.cc]
     if not args.yes:
         print("预览（尚未发送）：")
         print(f"  发件: {args.sender}")
@@ -1203,10 +1197,47 @@ def cmd_send(args: argparse.Namespace) -> int:
         print()
         print("确认发送请加 --yes 重跑同一条命令。")
         return 0
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-    sys.stdout.write(proc.stdout)
-    sys.stderr.write(proc.stderr)
-    return proc.returncode
+    backend = os.getenv("MAILCTL_SEND_BACKEND")
+    if backend:
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".html") as content:
+                content.write(f"<pre>{html.escape(body)}</pre>")
+                content.flush()
+                command = [backend, "--from", args.sender, "--to", args.to,
+                           "--subject", args.subject, "--html-file", content.name]
+                if args.cc:
+                    command.extend(["--cc", args.cc])
+                return subprocess.run(command, timeout=180).returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise MailctlError(f"发送程序失败（{type(exc).__name__}）") from None
+
+    host = os.getenv("MAILCTL_SMTP_HOST")
+    if not host:
+        raise MailctlError("请设置 MAILCTL_SMTP_HOST")
+    try:
+        message = EmailMessage()
+        message["From"] = args.sender
+        message["To"] = args.to
+        if args.cc:
+            message["Cc"] = args.cc
+        message["Subject"] = args.subject
+        message.set_content(body)
+        port = int(os.getenv("MAILCTL_SMTP_PORT", "465"))
+        context = ssl.create_default_context()
+        with smtplib.SMTP_SSL(host, port, timeout=180, context=context) as smtp:
+            user = os.getenv("MAILCTL_SMTP_USER")
+            if user:
+                password = os.getenv("MAILCTL_SMTP_PASSWORD")
+                if not password:
+                    raise MailctlError("请设置 MAILCTL_SMTP_PASSWORD")
+                smtp.login(user, password)
+            refused = smtp.send_message(message)
+    except (OSError, ValueError, smtplib.SMTPException) as exc:
+        raise MailctlError(f"SMTP 发信失败（{type(exc).__name__}）") from None
+    if refused:
+        raise MailctlError("部分收件人被拒收，请核实投递结果后再重试")
+    print("SMTP 服务器已接收邮件。")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1270,7 +1301,7 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--unread", dest="read", action="store_false")
     p.set_defaults(func=cmd_mark)
 
-    p = sub.add_parser("send", help="发信（经 cs mail send）")
+    p = sub.add_parser("send", help="发信（经 SMTP）")
     p.add_argument("--from", dest="sender", required=True)
     p.add_argument("--to", required=True)
     p.add_argument("--cc")

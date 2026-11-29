@@ -8,7 +8,7 @@
 #
 # 为什么 skill 挂的是**目录**而不是 SKILL.md 单文件：各 Agent 的 skill 发现逻辑
 # 都按「skills/<name>/SKILL.md」找目录，链单个文件的话 Agent 根本扫不到
-# （2026-11-28 实测：链成文件后 cs skill list / 各 Agent 都看不见这个能力）。
+# （2026-11-28 实测：链成文件后 各 Agent 看不见这个能力）。
 #
 # 用法：
 #   ./install.sh              安装 CLI + skill

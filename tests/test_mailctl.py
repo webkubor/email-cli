@@ -33,6 +33,46 @@ def load_tui():
     return module
 
 
+class SendTests(unittest.TestCase):
+    def test_preview_skips_delivery_and_smtp_delivers_message(self):
+        from unittest.mock import patch
+
+        mc = load_module()
+        args = ["send", "--from", "sender@example.org", "--to", "to@example.org",
+                "--cc", "cc@example.org", "--subject", "Test", "--body", "Plain text"]
+        with patch.dict(mc.os.environ, {"MAILCTL_SMTP_HOST": "mock.invalid"}, clear=True), \
+                patch.object(mc.smtplib, "SMTP_SSL") as smtp:
+            self.assertEqual(mc.main(args), 0)
+            smtp.assert_not_called()
+            client = smtp.return_value.__enter__.return_value
+            client.send_message.return_value = {}
+            self.assertEqual(mc.main(args + ["--yes"]), 0)
+            message = client.send_message.call_args.args[0]
+            self.assertEqual(message["Cc"], "cc@example.org")
+            self.assertEqual(message.get_content().strip(), "Plain text")
+
+    def test_backend_receives_private_html_file_and_returns_status(self):
+        from unittest.mock import patch
+        from subprocess import CompletedProcess
+
+        mc = load_module()
+        files = []
+        def backend(command, timeout):
+            path = Path(command[command.index("--html-file") + 1])
+            files.append(path)
+            self.assertEqual(timeout, 180)
+            self.assertEqual(path.read_text(), "<pre>&lt;text&gt;</pre>")
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            return CompletedProcess(command, 17)
+
+        with patch.dict(mc.os.environ, {"MAILCTL_SEND_BACKEND": "mock"}, clear=True), \
+                patch.object(mc.subprocess, "run", side_effect=backend):
+            status = mc.main(["send", "--from", "from@example.org", "--to", "to@example.org",
+                              "--subject", "Test", "--body", "<text>", "--yes"])
+        self.assertEqual(status, 17)
+        self.assertFalse(files[0].exists())
+
+
 class AccountDiscoveryTests(unittest.TestCase):
     def test_account_inventory_keeps_chrome_on_apple_mail_timeout(self):
         from contextlib import redirect_stderr

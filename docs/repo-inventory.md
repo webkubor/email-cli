@@ -1,6 +1,6 @@
 # 本机 GitHub 开源项目盘点（2026-11-28）
 
-盘点对象：`github.com/webkubor` 名下全部仓库 + 本机检出的所有仓（CS 台账 112 个）。
+盘点对象：`github.com/webkubor` 名下全部仓库 + 本机检出的所有仓。
 目的：找出**功能重叠**（同一个问题有两套实现）和**定位不清**（看不出干嘛用的）两类问题。
 
 ## 结论速览
@@ -49,7 +49,7 @@
 配置没有版本语义，也没有发布流程。两者混在一起，工具的版本号会被配置的改动噪音淹没。
 
 **它现在包含**（`home/.local/libexec/` 下 60+ 个自写运维脚本）：
-`cs-*.sh`（CS 心跳/巡检/回收）、`error-watch.*`、`modelgo-followup`、
+`error-watch.*`、`modelgo-followup`、
 `snapshot-agent-configs.sh`、`weekly-reconcile.sh`、`fuel-report-mac.py` 等。
 
 **可改进点**：README 首屏没写「哪些东西应该进来、哪些不该进来」的准入规则，
@@ -116,6 +116,6 @@
 
 GitLab 侧 54 个仓分三类：**公司业务**（modelgo-\* / ai-quality-platform / ai-skills，
 `blocked-employer`）、**自有业务**（hym-\* / 聚光V3 / wecom-relay）、
-**个人项目**（CortexOS / cs-app / skillhub / blog / novels / gham / supercli 等）。
+**个人项目**（skillhub / blog / novels / gham / supercli 等）。
 
 跨平台公开的项目（工具 CLI、Agent Skill、插件）统一放 GitHub；私有与业务系统放 GitLab。

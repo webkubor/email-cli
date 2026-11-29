@@ -1,6 +1,6 @@
 ---
 name: mailctl
-description: "本机多邮箱账号管理：一台 Mac 上同时有 Apple Mail 配好的几个 Gmail/Google/163 账号、Chrome 里登录的几个 Gmail，跨应用查信没有单一入口。mailctl 把『我有哪些邮箱 / 哪个邮箱最近收了什么 / 有没有某封邮件 / 验证码是多少 / 哪个文件夹有多少封』变成一条命令，可一次扫全部账号。发信走 cs mail send。触发词：邮箱、邮件、收件箱、Gmail、谷歌邮箱、验证码、订阅邮件、账单邮件、未读、哪个邮箱、邮件提醒、GitHub 通知、GitLab 通知、mailctl。"
+description: "本机多邮箱账号管理：一台 Mac 上同时有 Apple Mail 配好的几个 Gmail/Google/163 账号、Chrome 里登录的几个 Gmail，跨应用查信没有单一入口。mailctl 把『我有哪些邮箱 / 哪个邮箱最近收了什么 / 有没有某封邮件 / 验证码是多少 / 哪个文件夹有多少封』变成一条命令，可一次扫全部账号。发信走 SMTP。触发词：邮箱、邮件、收件箱、Gmail、谷歌邮箱、验证码、订阅邮件、账单邮件、未读、哪个邮箱、邮件提醒、GitHub 通知、GitLab 通知、mailctl。"
 version: 0.3.0
 license: MIT
 author: webkubor
@@ -39,8 +39,7 @@ metadata:
 
 - **管**：账号清点、列信、搜信、读正文、提取验证码、标记已读、文件夹统计。
 - **不管**：写操作以外的任何 Gmail 账号设置（改密、开 IMAP、删账号）——那些必须你在网页里点。
-- **发信**：只走 `cs mail send`（163 SMTP / Resend 域名邮箱）。Gmail 自家 SMTP 在本机被
-  代理链截断（`smtp.gmail.com` TLS 握手 EOF），所以 mailctl 不假装能直接从 Gmail 发信。
+- **发信**：发送前设置 `MAILCTL_SMTP_HOST`（隐式 TLS，默认 465，可用 `MAILCTL_SMTP_PORT` 修改）。服务器要求认证时，设置 `MAILCTL_SMTP_USER` 和 `MAILCTL_SMTP_PASSWORD`。省略 `--yes` 只预览，不连接服务器。也可将 `MAILCTL_SEND_BACKEND` 设为一个可执行文件以替代 SMTP；它接收 `--from/--to/--subject/--html-file` 和可选 `--cc`，退出码透传。
 
 ## 命令
 
@@ -54,7 +53,7 @@ metadata:
 | `mailctl read --account <A> --id <N>` | 读某封正文（按 list/search 输出里的序号） |
 | `mailctl stats [--account <A>]` | 汇总：总数、最新一封、各文件夹数量 |
 | `mailctl mark --account <A> --id <N> [--read\|--unread]` | 标记已读/未读 |
-| `mailctl send --from <A> --to <T> --subject <S> [--body B\|--body-file F] --yes` | 发信（经 cs mail send） |
+| `mailctl send --from <A> --to <T> --subject <S> [--body B\|--body-file F] --yes` | 发信（经 SMTP） |
 | `mailctl list --json` / `mailctl search --query <Q> --json` | 机器可读输出（Agent 用这份数据） |
 | `mailtui` | 终端界面（同一套数据层，人和 Agent 看到的是同一份） |
 | `mailtui --dump` | 非交互渲染成纯文本（体检 / 脚本用） |
@@ -190,5 +189,4 @@ web 通道标记已读/未读走了 5 轮才做对，坑都在这（已修，别
 
 - **CLI 本体 + 本技能文档**：本仓 `email-cli`（`scripts/mailctl`、`SKILL.md`）。
 - `install.sh` 把 CLI 软链到 `~/.local/bin/mailctl`，把本仓软链进 8 个 Agent 的 skills 目录
-  （claude / codex / agents / dsh / magpie / hermes / gemini / antigravity），
-  并登记进 CS 的 `var/skill-roots.txt`，所以 `cs skill list` 与 `cs skill show mailctl` 都能看到。
+  （claude / codex / agents / dsh / magpie / hermes / gemini / antigravity）。
